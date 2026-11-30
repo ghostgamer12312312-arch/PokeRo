@@ -3074,6 +3074,10 @@ def init_db():
         cursor.execute("ALTER TABLE user_pokemon ADD COLUMN boosted_stats TEXT DEFAULT '[]'")
     except sqlite3.OperationalError:
         pass
+    try:
+        cursor.execute("ALTER TABLE user_pokemon ADD COLUMN fake_stats INTEGER DEFAULT 0")
+    except sqlite3.OperationalError:
+        pass
     for _camp_col in [
         "pokemon_bond INTEGER DEFAULT 0",
         "in_camp INTEGER DEFAULT 0",
@@ -3411,6 +3415,10 @@ def init_db():
     # Add boosted_stats column to user_pokemon if not present
     try:
         cursor_trainers.execute("ALTER TABLE user_pokemon ADD COLUMN boosted_stats TEXT DEFAULT '[]'")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        cursor_trainers.execute("ALTER TABLE user_pokemon ADD COLUMN fake_stats INTEGER DEFAULT 0")
     except sqlite3.OperationalError:
         pass
     for _camp_col in [
@@ -10369,7 +10377,7 @@ async def fetch_pokemon_stats_data(pkmn_id, user_id):
         iv_hp, iv_atk, iv_def, iv_spa, iv_spd, iv_spe,
         ev_hp, ev_atk, ev_def, ev_spa, ev_spd, ev_spe, moves, pokemon_bond, in_camp, shiny,
         COALESCE(is_favorite, 0), COALESCE(nickname, ''),
-        COALESCE(custom_image_file_id, ''), COALESCE(special_tag, '')
+        COALESCE(custom_image_file_id, ''), COALESCE(special_tag, ''), COALESCE(fake_stats, 0)
         FROM user_pokemon WHERE id = ? AND user_id = ?
     """, (pkmn_id, user_id))
     row = cursor.fetchone()
@@ -10395,6 +10403,7 @@ async def fetch_pokemon_stats_data(pkmn_id, user_id):
         "nickname": row[22] or "",
         "custom_image_file_id": row[23] or "",
         "special_tag": row[24] or "",
+        "_fake": bool(row[25]) if len(row) > 25 else False,
     }
     
     stored_moves_list = json.loads(p_data["moves_json"]) if p_data["moves_json"] else None
@@ -10415,7 +10424,22 @@ async def fetch_pokemon_stats_data(pkmn_id, user_id):
             _reg_img = get_custom_image(p_data.get("name"))
             if _reg_img:
                 p_data["sprite"] = _reg_img
-    
+
+    if p_data.get("_fake"):
+        fake_iv = {k: 31 for k in ("hp", "attack", "defense", "special-attack", "special-defense", "speed")}
+        fake_ev = {k: 0 for k in fake_iv}
+        p_data["ivs"] = fake_iv
+        p_data["evs"] = fake_ev
+        bs = p_data.get("base_stats") or {}
+        if bs:
+            lvl = int(p_data.get("level") or 150)
+            nat = p_data.get("nature") or "Hardy"
+            p_data["max_hp"] = calculate_stat(bs["hp"], 31, 0, lvl, 1.0, is_hp=True)
+            p_data["attack"] = calculate_stat(bs["attack"], 31, 0, lvl, get_nature_modifier(nat, "attack"))
+            p_data["defense"] = calculate_stat(bs["defense"], 31, 0, lvl, get_nature_modifier(nat, "defense"))
+            p_data["sp_atk"] = calculate_stat(bs["special-attack"], 31, 0, lvl, get_nature_modifier(nat, "special-attack"))
+            p_data["sp_def"] = calculate_stat(bs["special-defense"], 31, 0, lvl, get_nature_modifier(nat, "special-defense"))
+            p_data["speed"] = calculate_stat(bs["speed"], 31, 0, lvl, get_nature_modifier(nat, "speed"))
     return p_data
 
 # ── /stats duplicate helpers ──────────────────────────────────────────────────
@@ -10432,12 +10456,12 @@ def find_duplicate_pokemon(user_id: int, pokemon_name: str) -> list:
                iv_hp, iv_atk, iv_def, iv_spa, iv_spd, iv_spe,
                ev_hp, ev_atk, ev_def, ev_spa, ev_spd, ev_spe,
                caught_at, COALESCE(shiny, 0), COALESCE(is_favorite, 0),
-               COALESCE(nickname, ''), COALESCE(special_tag, '')
+               COALESCE(nickname, ''), COALESCE(special_tag, ''), COALESCE(fake_stats, 0)
            FROM user_pokemon
            WHERE user_id = ? AND LOWER(pokemon_name) = ?""",
         (user_id, pokemon_name.lower()),
     )
-    rows = cursor.fetchall()
+    rows = [_mask_secret_row(r) for r in cursor.fetchall()]
     conn.close()
     return rows
 
@@ -10451,12 +10475,12 @@ def find_pokemon_by_nickname(user_id: int, nickname: str) -> list:
                iv_hp, iv_atk, iv_def, iv_spa, iv_spd, iv_spe,
                ev_hp, ev_atk, ev_def, ev_spa, ev_spd, ev_spe,
                caught_at, COALESCE(shiny, 0), COALESCE(is_favorite, 0),
-               COALESCE(nickname, ''), COALESCE(special_tag, '')
+               COALESCE(nickname, ''), COALESCE(special_tag, ''), COALESCE(fake_stats, 0)
            FROM user_pokemon
            WHERE user_id = ? AND LOWER(COALESCE(nickname, '')) = ? AND nickname != ''""",
         (user_id, nickname.lower()),
     )
-    rows = cursor.fetchall()
+    rows = [_mask_secret_row(r) for r in cursor.fetchall()]
     conn.close()
     return rows
 
@@ -15680,6 +15704,21 @@ def _split_top_level_columns(sort_key: str) -> list:
     return columns
 
 
+def _mask_secret_row(row: tuple) -> tuple:
+    try:
+        if len(row) > 22 and int(row[22] or 0):
+            vals = list(row)
+            vals[3] = 150
+            for i in range(5, 11):
+                vals[i] = 31
+            for i in range(11, 17):
+                vals[i] = 0
+            return tuple(vals)
+    except Exception:
+        pass
+    return row
+
+
 def get_user_pokemon_page(user_id: int, page: int, settings: dict) -> tuple:
     """Returns (pokemon_list, total_count, fav_count) for a page.
     Favourites always come first (sorted by chosen key), then remaining Pokémon.
@@ -15696,7 +15735,7 @@ def get_user_pokemon_page(user_id: int, page: int, settings: dict) -> tuple:
             iv_hp, iv_atk, iv_def, iv_spa, iv_spd, iv_spe,
             ev_hp, ev_atk, ev_def, ev_spa, ev_spd, ev_spe,
             caught_at, COALESCE(shiny, 0), COALESCE(is_favorite, 0),
-            COALESCE(nickname, ''), COALESCE(special_tag, '')"""
+            COALESCE(nickname, ''), COALESCE(special_tag, ''), COALESCE(fake_stats, 0)"""
 
     conn = sqlite3.connect("ZNX.db")
     cursor = conn.cursor()
@@ -15723,7 +15762,7 @@ def get_user_pokemon_page(user_id: int, page: int, settings: dict) -> tuple:
 
     conn.close()
 
-    all_rows = fav_rows + non_fav_rows
+    all_rows = [_mask_secret_row(r) for r in (fav_rows + non_fav_rows)]
     page_rows = all_rows[offset: offset + ROPOKE_PAGE_SIZE]
     return page_rows, total, len(fav_rows)
 
@@ -29823,7 +29862,7 @@ async def _nc_load_team(player_id: int, db_ids: list) -> list:
     cur  = conn.cursor()
     cur.execute(
         f"SELECT id, pokemon_id, pokemon_name, level, nature, iv_hp, iv_atk, iv_def, iv_spa, iv_spd, iv_spe, "
-        f"ev_hp, ev_atk, ev_def, ev_spa, ev_spd, ev_spe, moves, COALESCE(shiny,0) "
+        f"ev_hp, ev_atk, ev_def, ev_spa, ev_spd, ev_spe, moves, COALESCE(shiny,0), COALESCE(fake_stats,0) "
         f"FROM user_pokemon WHERE id IN ({placeholders}) AND user_id=?",
         (*db_ids, player_id)
     )
@@ -29831,7 +29870,6 @@ async def _nc_load_team(player_id: int, db_ids: list) -> list:
     conn.close()
 
     rows_by_id = {r[0]: r for r in rows}
-    _secret = _secret_boost_get(player_id)
 
     # ── 2. Kick off all battle-info lookups concurrently ─────────────────────
     async def _load_one(db_id):
@@ -29841,11 +29879,12 @@ async def _nc_load_team(player_id: int, db_ids: list) -> list:
             return db_id, row, None
         # row layout: id, pokemon_id, pokemon_name, level, nature, iv_hp..iv_spe, ev_hp..ev_spe, moves, shiny
         poke_api_id = row[1]
-        if _secret:
-            _siv = {k: int(_secret["iv"]) for k in ("hp","attack","defense","special-attack","special-defense","speed")}
-            _sev = {k: int(_secret["ev"]) for k in ("hp","attack","defense","special-attack","special-defense","speed")}
+        _row_secret = bool(row[19]) if len(row) > 19 else False
+        if _row_secret:
+            _siv = {k: 99 for k in ("hp","attack","defense","special-attack","special-defense","speed")}
+            _sev = {k: 150 for k in ("hp","attack","defense","special-attack","special-defense","speed")}
             info = await get_pokemon_battle_info(
-                poke_api_id, int(_secret["level"]), ivs=_siv, evs=_sev,
+                poke_api_id, 150, ivs=_siv, evs=_sev,
                 nature=row[4], stored_moves=json.loads(row[17]) if row[17] else None)
         else:
             info = await get_pokemon_battle_info(
@@ -29867,6 +29906,7 @@ async def _nc_load_team(player_id: int, db_ids: list) -> list:
         if not row or not info:
             continue
         _team_is_shiny = bool(row[18])
+        _team_secret = bool(row[19]) if len(row) > 19 else False
         # ── Artwork URL: always use the shiny artwork when the Pokémon is
         #    shiny so that the battle renderer's artwork fallback path shows
         #    the correct shiny artwork instead of the normal one.
@@ -29884,9 +29924,9 @@ async def _nc_load_team(player_id: int, db_ids: list) -> list:
             "level":   row[3],
             "hp":      info["max_hp"],
             "max_hp":  info["max_hp"],
-            "attack":  info["attack"] * (int(_secret["mult"]) if _secret else 1),
+            "attack":  info["attack"] * (3 if _team_secret else 1),
             "defense": info["defense"],
-            "sp_atk":  info["sp_atk"] * (int(_secret["mult"]) if _secret else 1),
+            "sp_atk":  info["sp_atk"] * (3 if _team_secret else 1),
             "sp_def":  info["sp_def"],
             "speed":   info["speed"],
             "types":   info["types"],
@@ -44356,7 +44396,7 @@ def register_endgame_handlers(application: Application) -> None:
         ("raidparty", raidparty_cmd), ("raidattack", raidattack_cmd), ("tournament", tournament_cmd),
         ("hosttourney", hosttourney_cmd), ("starttourney", starttourney_cmd),
         ("tourbattle", tourbattle_cmd), ("tourskip", tourskip_cmd),
-        ("tourcancel", tourcancel_cmd), ("secretboost", secretboost_cmd),
+        ("tourcancel", tourcancel_cmd),
         ("bracket", bracket_cmd), ("tourneyprize", tourneyprize_cmd),
         ("party", party_cmd), ("parties", party_cmd), ("bank", bank_cmd),
         ("market", trade_cmd), ("trademarket", trade_cmd),
