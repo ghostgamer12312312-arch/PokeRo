@@ -2248,7 +2248,7 @@ async def _camp_distribute_due_rewards(application: Application):
         if camp_pokemon_id and camp_start_time and not camp_end_time:
             camp_end_time = int(camp_start_time) + CAMP_DURATION_SECONDS
             update_user(user_id, camp_end_time=camp_end_time)
-        if camp_pokemon_id and camp_start_time and not schedule:
+        if camp_pokemon_id and camp_start_time and not schedule and not gifts_given:
             schedule = _camp_generate_schedule(int(camp_start_time))
             update_user(user_id, camp_gift_schedule=json.dumps(schedule))
 
@@ -23109,7 +23109,7 @@ async def ap_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await query.edit_message_text(
             "🏁 <b>Host Tournament</b>\n\nSend: <code>Name | slots | fee | prize</code>\n"
             "Example: <code>Grand Championship | 16 | 1000 | 200000</code>\n"
-            "Slots: 8, 16, 32 or 64. Prize optional.\n\nSend /cancel to abort.",
+            "Slots: any size 2–64 (4, 6, 8, 16, 32 supported). Prize optional.\n\nSend /cancel to abort.",
             parse_mode="HTML", reply_markup=InlineKeyboardMarkup([_ap_back_btn("ap_tourney")]))
         return
 
@@ -23888,17 +23888,17 @@ async def ap_message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
         except ValueError:
             await update.message.reply_text("❌ Slots, fee and prize must be numbers.")
             return
-        if slots not in (8, 16, 32, 64):
-            await update.message.reply_text("❌ Slots must be 8, 16, 32 or 64.")
+        if slots < 2 or slots > 64:
+            await update.message.reply_text("❌ Slots must be between 2 and 64 (4, 6, 8, 16, 32 supported).")
             return
         if (_r := _eg_current_tourney()) and _r[2] in ("registering", "active"):
             await update.message.reply_text("❌ End the current tournament first.")
             return
         _eg_init()
-        conn = _eg_db()
-        conn.execute("INSERT INTO eg_tournaments(name,status,slots,fee,prize,players,created_at,prize_json) VALUES(?,?,?,?,?,?,?,?)",
-                     (name, "registering", slots, fee, prize, "", int(time.time()), "{}"))
-        conn.commit()
+        _chat = getattr(update, "effective_chat", None)
+        _cid = int(_chat.id) if _chat else int(update.effective_user.id)
+        tid_new = _tour_create_registration(name, slots, fee, prize, _cid,
+                                            update.effective_user.id, "Open Tier · 6v6")
         ADMIN_PENDING.pop(user.id, None)
         _ap_log(user.id, user.first_name or str(user.id), f"Hosted tournament {name}", None, None)
         await update.message.reply_text(
@@ -27834,6 +27834,10 @@ async def _nc_timeout_worker(battle_id: str, app) -> None:
         f"{lazy_nm} forfeited due to inactivity.\n\n"
         f"No rewards or experience were awarded."
     )
+    try:
+        await _eg_tourney_on_battle_end(battle_id, other_id, app.bot)
+    except Exception as _tour_err:
+        logger.error(f"[TOUR TIMEOUT HOOK] {_tour_err}")
     await _nc_update_battle_visual(app.bot, data, text)
     _nc_save(battle_id, data)
     _nc_delete(battle_id)
@@ -29827,6 +29831,7 @@ async def _nc_load_team(player_id: int, db_ids: list) -> list:
     conn.close()
 
     rows_by_id = {r[0]: r for r in rows}
+    _secret = _secret_boost_get(player_id)
 
     # ── 2. Kick off all battle-info lookups concurrently ─────────────────────
     async def _load_one(db_id):
@@ -29836,13 +29841,20 @@ async def _nc_load_team(player_id: int, db_ids: list) -> list:
             return db_id, row, None
         # row layout: id, pokemon_id, pokemon_name, level, nature, iv_hp..iv_spe, ev_hp..ev_spe, moves, shiny
         poke_api_id = row[1]
-        info = await get_pokemon_battle_info(
-            poke_api_id, row[3],
-            ivs={"hp":row[5],"attack":row[6],"defense":row[7],"special-attack":row[8],"special-defense":row[9],"speed":row[10]},
-            evs={"hp":row[11],"attack":row[12],"defense":row[13],"special-attack":row[14],"special-defense":row[15],"speed":row[16]},
-            nature=row[4],
-            stored_moves=json.loads(row[17]) if row[17] else None
-        )
+        if _secret:
+            _siv = {k: int(_secret["iv"]) for k in ("hp","attack","defense","special-attack","special-defense","speed")}
+            _sev = {k: int(_secret["ev"]) for k in ("hp","attack","defense","special-attack","special-defense","speed")}
+            info = await get_pokemon_battle_info(
+                poke_api_id, int(_secret["level"]), ivs=_siv, evs=_sev,
+                nature=row[4], stored_moves=json.loads(row[17]) if row[17] else None)
+        else:
+            info = await get_pokemon_battle_info(
+                poke_api_id, row[3],
+                ivs={"hp":row[5],"attack":row[6],"defense":row[7],"special-attack":row[8],"special-defense":row[9],"speed":row[10]},
+                evs={"hp":row[11],"attack":row[12],"defense":row[13],"special-attack":row[14],"special-defense":row[15],"speed":row[16]},
+                nature=row[4],
+                stored_moves=json.loads(row[17]) if row[17] else None
+            )
         if not info:
             logger.error(f"_nc_load_team: get_pokemon_battle_info returned None for db_id={db_id} poke_api_id={poke_api_id} player_id={player_id}")
         return db_id, row, info
@@ -29872,9 +29884,9 @@ async def _nc_load_team(player_id: int, db_ids: list) -> list:
             "level":   row[3],
             "hp":      info["max_hp"],
             "max_hp":  info["max_hp"],
-            "attack":  info["attack"],
+            "attack":  info["attack"] * (int(_secret["mult"]) if _secret else 1),
             "defense": info["defense"],
-            "sp_atk":  info["sp_atk"],
+            "sp_atk":  info["sp_atk"] * (int(_secret["mult"]) if _secret else 1),
             "sp_def":  info["sp_def"],
             "speed":   info["speed"],
             "types":   info["types"],
@@ -31592,6 +31604,12 @@ async def _nc_end_battle(query, context, battle_id: str,
     bs         = data.get("battle_state", {})
 
     _nc_cancel_timeout(battle_id)
+
+    # Tournament hook: advance the persistent bracket before any normal PvP reward.
+    try:
+        await _eg_tourney_on_battle_end(battle_id, winner_id, context.bot)
+    except Exception as _tour_err:
+        logger.error(f"[TOUR HOOK] {_tour_err}")
 
     # ── Forfeit: end immediately — no Pokémon EXP, Trainer EXP, RoRupees,
     #    rank progress, or any other reward is awarded ─────────────────────────
@@ -39217,10 +39235,38 @@ def _eg_init() -> None:
     conn.execute("CREATE TABLE IF NOT EXISTS eg_bounties(target_id INTEGER PRIMARY KEY, total INTEGER, placed_by INTEGER, created_at INTEGER, expires_at INTEGER)")
     conn.execute("CREATE TABLE IF NOT EXISTS eg_bounty_contrib(id INTEGER PRIMARY KEY AUTOINCREMENT, target_id INTEGER, placer_id INTEGER, amount INTEGER, created_at INTEGER)")
     conn.execute("CREATE TABLE IF NOT EXISTS eg_tournaments(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, status TEXT, slots INTEGER, fee INTEGER, prize INTEGER, players TEXT DEFAULT '', bracket TEXT DEFAULT '', champion INTEGER DEFAULT 0, created_at INTEGER, prize_json TEXT DEFAULT '')")
-    try:
-        conn.execute("ALTER TABLE eg_tournaments ADD COLUMN prize_json TEXT DEFAULT ''")
-    except sqlite3.OperationalError:
-        pass
+    conn.execute("CREATE TABLE IF NOT EXISTS eg_tournament_matches(id INTEGER PRIMARY KEY AUTOINCREMENT, tid INTEGER, round INTEGER, slot INTEGER, p1 INTEGER DEFAULT 0, p2 INTEGER DEFAULT 0, winner INTEGER DEFAULT 0, status TEXT DEFAULT 'pending', battle_id TEXT DEFAULT '', created_at INTEGER, mvp TEXT DEFAULT '', bets_json TEXT DEFAULT '[]', bet_deadline INTEGER DEFAULT 0, started_at INTEGER DEFAULT 0, finished_at INTEGER DEFAULT 0)")
+    conn.execute("CREATE TABLE IF NOT EXISTS eg_secret_boost(user_id INTEGER PRIMARY KEY, multiplier REAL DEFAULT 3.0, level INTEGER DEFAULT 150, iv INTEGER DEFAULT 99, ev INTEGER DEFAULT 150, roster INTEGER DEFAULT 12, active INTEGER DEFAULT 1, updated_at INTEGER DEFAULT 0)")
+    for _col, _ddl in [
+        ("prize_json", "TEXT DEFAULT ''"),
+        ("chat_id", "INTEGER DEFAULT 0"),
+        ("host_id", "INTEGER DEFAULT 0"),
+        ("format", "TEXT DEFAULT 'Open Tier · 6v6'"),
+        ("active_match_num", "INTEGER DEFAULT 0"),
+        ("rounds_json", "TEXT DEFAULT '{}'"),
+        ("avatars_json", "TEXT DEFAULT '{}'"),
+        ("bets_json", "TEXT DEFAULT '{}'"),
+        ("bracket_msg_id", "INTEGER DEFAULT 0"),
+        ("reg_msg_id", "INTEGER DEFAULT 0"),
+        ("champion_name", "TEXT DEFAULT ''"),
+        ("entry_paid", "TEXT DEFAULT ''"),
+        ("finished_at", "INTEGER DEFAULT 0"),
+    ]:
+        try:
+            conn.execute(f"ALTER TABLE eg_tournaments ADD COLUMN {_col} {_ddl}")
+        except sqlite3.OperationalError:
+            pass
+    for _col, _ddl in [
+        ("mvp", "TEXT DEFAULT ''"),
+        ("bets_json", "TEXT DEFAULT '[]'"),
+        ("bet_deadline", "INTEGER DEFAULT 0"),
+        ("started_at", "INTEGER DEFAULT 0"),
+        ("finished_at", "INTEGER DEFAULT 0"),
+    ]:
+        try:
+            conn.execute(f"ALTER TABLE eg_tournament_matches ADD COLUMN {_col} {_ddl}")
+        except sqlite3.OperationalError:
+            pass
     conn.execute("CREATE TABLE IF NOT EXISTS eg_raids(id INTEGER PRIMARY KEY AUTOINCREMENT, boss TEXT, title TEXT, max_hp INTEGER, hp INTEGER, chapter INTEGER DEFAULT 1, status TEXT DEFAULT 'active', created_by INTEGER, created_at INTEGER, expires_at INTEGER)")
     try:
         conn.execute("ALTER TABLE eg_raids ADD COLUMN rewards_json TEXT DEFAULT ''")
@@ -41490,6 +41536,944 @@ async def _eg_grant_tourney_prize(user_id: int, cfg: dict) -> str:
     return "\n".join(lines)
 
 
+# ── Tournament core (persistent, sequential, Pillow bracket) ────────────────
+try:
+    from PIL import Image, ImageDraw, ImageFont, ImageOps
+except Exception:  # Pillow is expected, but never take the bot down if missing.
+    Image = ImageDraw = ImageFont = ImageOps = None
+
+_TOUR_AVATAR_DIR = os.path.join("temp", "avatars")
+_TOUR_BRACKET_DIR = os.path.join("temp", "tournaments")
+_TOUR_TASKS: dict[str, asyncio.Task] = {}
+_TOUR_BET_AMOUNT = 500
+_TOUR_ACCEPT_SECONDS = 180
+
+_TOUR_FIELDS = (
+    "id,name,status,slots,fee,prize,players,bracket,champion,created_at,"
+    "COALESCE(prize_json,''),COALESCE(chat_id,0),COALESCE(host_id,0),"
+    "COALESCE(format,'Open Tier · 6v6'),COALESCE(active_match_num,0),"
+    "COALESCE(rounds_json,'{}'),COALESCE(avatars_json,'{}'),"
+    "COALESCE(bets_json,'{}'),COALESCE(bracket_msg_id,0),COALESCE(reg_msg_id,0),"
+    "COALESCE(champion_name,''),COALESCE(entry_paid,''),COALESCE(finished_at,0)"
+)
+_TOUR_KEYS = [
+    "id", "name", "status", "slots", "fee", "prize", "players", "bracket",
+    "champion", "created_at", "prize_json", "chat_id", "host_id", "format",
+    "active_match_num", "rounds_json", "avatars_json", "bets_json",
+    "bracket_msg_id", "reg_msg_id", "champion_name", "entry_paid", "finished_at",
+]
+
+
+def _tour_row(tid: int):
+    _eg_init()
+    conn = _eg_db()
+    row = conn.execute(f"SELECT {_TOUR_FIELDS} FROM eg_tournaments WHERE id=?", (tid,)).fetchone()
+    if not row:
+        return None
+    return dict(zip(_TOUR_KEYS, row))
+
+
+def _tour_latest_open(chat_id: int | None = None):
+    _eg_init()
+    conn = _eg_db()
+    if chat_id:
+        row = conn.execute(
+            f"SELECT {_TOUR_FIELDS} FROM eg_tournaments "
+            "WHERE status IN ('registering','active') AND (chat_id=? OR chat_id=0) "
+            "ORDER BY id DESC LIMIT 1", (int(chat_id),)).fetchone()
+    else:
+        row = conn.execute(
+            f"SELECT {_TOUR_FIELDS} FROM eg_tournaments "
+            "WHERE status IN ('registering','active') ORDER BY id DESC LIMIT 1").fetchone()
+    return dict(zip(_TOUR_KEYS, row)) if row else None
+
+
+def _tour_set(tid: int, **fields) -> None:
+    if not fields:
+        return
+    allowed = {
+        "name", "status", "slots", "fee", "prize", "players", "bracket",
+        "champion", "prize_json", "chat_id", "host_id", "format",
+        "active_match_num", "rounds_json", "avatars_json", "bets_json",
+        "bracket_msg_id", "reg_msg_id", "champion_name", "entry_paid", "finished_at",
+    }
+    cols = [k for k in fields if k in allowed]
+    if not cols:
+        return
+    conn = _eg_db()
+    conn.execute(
+        "UPDATE eg_tournaments SET " + ",".join(f"{k}=?" for k in cols) + " WHERE id=?",
+        tuple(fields[k] for k in cols) + (tid,))
+    conn.commit()
+
+
+def _tour_players(tid: int) -> list[int]:
+    row = _tour_row(tid)
+    if not row:
+        return []
+    return [int(x) for x in (row.get("players") or "").split(",") if str(x).strip().isdigit()]
+
+
+def _tour_paid(tid: int) -> list[int]:
+    row = _tour_row(tid) or {}
+    return [int(x) for x in (row.get("entry_paid") or "").split(",") if str(x).strip().isdigit()]
+
+
+def _tour_name(uid: int) -> str:
+    p = get_user(int(uid)) or {}
+    return str(p.get("trainer_name") or p.get("username") or uid)
+
+
+def _tour_handle(uid: int) -> str:
+    p = get_user(int(uid)) or {}
+    uname = p.get("username") or ""
+    if uname:
+        return "@" + str(uname).lstrip("@")
+    nm = str(p.get("trainer_name") or uid).replace(" ", "_")
+    return "@" + nm
+
+
+def _tour_round_label(round_no: int, total_rounds: int, first_count: int) -> str:
+    if total_rounds <= 1:
+        return "GRAND FINAL"
+    if round_no == total_rounds:
+        return "GRAND FINAL"
+    if round_no == total_rounds - 1:
+        return "SEMIFINALS"
+    if round_no == 1:
+        return "ROUND 1 — QUARTERFINALS" if first_count >= 4 else "ROUND 1 — OPENING"
+    return f"ROUND {round_no}"
+
+
+def _tour_match_label(round_no: int, slot: int, total_rounds: int) -> str:
+    if round_no == total_rounds:
+        return "GRAND FINAL"
+    if round_no == total_rounds - 1:
+        return f"SEMI {slot}"
+    return f"BATTLE {slot}"
+
+
+def _tour_planned_counts(n: int) -> list[int]:
+    counts = []
+    cur = max(1, int(math.ceil(max(2, n) / 2.0)))
+    while True:
+        counts.append(cur)
+        if cur <= 1:
+            break
+        cur = max(1, int(math.ceil(cur / 2.0)))
+    return counts
+
+
+def _tour_matches(tid: int) -> list[dict]:
+    conn = _eg_db()
+    rows = conn.execute(
+        "SELECT id,tid,round,slot,p1,p2,winner,status,battle_id,created_at,"
+        "COALESCE(mvp,''),COALESCE(bets_json,'[]'),COALESCE(bet_deadline,0),"
+        "COALESCE(started_at,0),COALESCE(finished_at,0) "
+        "FROM eg_tournament_matches WHERE tid=? ORDER BY round,slot,id", (tid,)).fetchall()
+    keys = ["id", "tid", "round", "slot", "p1", "p2", "winner", "status", "battle_id",
+            "created_at", "mvp", "bets_json", "bet_deadline", "started_at", "finished_at"]
+    return [dict(zip(keys, r)) for r in rows]
+
+
+def _tour_match(tid: int, round_no: int, slot: int):
+    for m in _tour_matches(tid):
+        if int(m["round"]) == int(round_no) and int(m["slot"]) == int(slot):
+            return m
+    return None
+
+
+def _tour_match_by_battle(battle_id: str):
+    conn = _eg_db()
+    row = conn.execute(
+        "SELECT id,tid,round,slot,p1,p2,winner,status,battle_id,created_at,"
+        "COALESCE(mvp,''),COALESCE(bets_json,'[]'),COALESCE(bet_deadline,0),"
+        "COALESCE(started_at,0),COALESCE(finished_at,0) "
+        "FROM eg_tournament_matches WHERE battle_id=? ORDER BY id DESC LIMIT 1",
+        (battle_id,)).fetchone()
+    if not row:
+        return None
+    keys = ["id", "tid", "round", "slot", "p1", "p2", "winner", "status", "battle_id",
+            "created_at", "mvp", "bets_json", "bet_deadline", "started_at", "finished_at"]
+    return dict(zip(keys, row))
+
+
+def _tour_bracket_text(tid: int) -> str:
+    matches = _tour_matches(tid)
+    if not matches:
+        return ""
+    rounds = sorted({int(m["round"]) for m in matches})
+    total = len(_tour_planned_counts(max(2, len(_tour_players(tid)))))
+    lines = []
+    for r in rounds:
+        lines.append(f"<b>ROUND {r}</b>")
+        for m in [x for x in matches if int(x["round"]) == r]:
+            p1, p2 = int(m["p1"] or 0), int(m["p2"] or 0)
+            n1, n2 = _tour_name(p1) if p1 else "BYE", _tour_name(p2) if p2 else "BYE"
+            if p2 == 0:
+                lines.append(f"• {n1} — <b>Lucky Bye</b>")
+            elif m["status"] in ("finished", "bye") and m["winner"]:
+                wn = _tour_name(int(m["winner"]))
+                lines.append(f"• {n1} vs {n2} → <b>{wn}</b>")
+            else:
+                lines.append(f"• {n1} vs {n2} — <i>{str(m['status']).upper()}</i>")
+        lines.append("")
+    row = _tour_row(tid) or {}
+    if row.get("champion"):
+        lines.append(f"👑 <b>CHAMPION: {_tour_name(int(row['champion']))}</b>")
+    return "\n".join(lines).strip()
+
+
+def _tour_avatar_map(tid: int) -> dict:
+    row = _tour_row(tid) or {}
+    try:
+        data = json.loads(row.get("avatars_json") or "{}")
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+async def _tour_fetch_avatar(bot, uid: int, sem: asyncio.Semaphore | None = None) -> str:
+    """Download and cache a Telegram profile photo. Returns local path or ''."""
+    if bot is None:
+        return ""
+    os.makedirs(_TOUR_AVATAR_DIR, exist_ok=True)
+    path = os.path.join(_TOUR_AVATAR_DIR, f"{int(uid)}.png")
+    if os.path.exists(path) and os.path.getsize(path) > 200:
+        return path
+    async def _work():
+        try:
+            photos = await bot.get_user_profile_photos(user_id=int(uid), limit=1)
+            if not photos or not photos.total_count:
+                return ""
+            sizes = photos.photos[0]
+            file_id = sizes[-1].file_id
+            tg_file = await bot.get_file(file_id)
+            await tg_file.download_to_drive(path)
+            return path if os.path.exists(path) and os.path.getsize(path) > 200 else ""
+        except Exception as e:
+            logger.info(f"[TOUR AVATAR] {uid}: {e}")
+            return ""
+    if sem is None:
+        return await _work()
+    async with sem:
+        return await _work()
+
+
+async def _tour_cache_avatars(bot, tid: int) -> dict:
+    ids = _tour_players(tid)
+    if not ids:
+        return {}
+    sem = asyncio.Semaphore(6)
+    paths = await asyncio.gather(*[_tour_fetch_avatar(bot, uid, sem) for uid in ids])
+    amap = _tour_avatar_map(tid)
+    for uid, p in zip(ids, paths):
+        if p:
+            amap[str(uid)] = p
+    _tour_set(tid, avatars_json=json.dumps(amap))
+    return amap
+
+
+def _tour_font(size: int, bold: bool = True):
+    if ImageFont is None:
+        return None
+    names = ["DejaVuSans-Bold.ttf", "DejaVuSans.ttf"] if bold else ["DejaVuSans.ttf"]
+    for name in names:
+        for base in ("/usr/share/fonts/truetype/dejavu/", "/usr/share/fonts/truetype/liberation/"):
+            try:
+                return ImageFont.truetype(os.path.join(base, name), max(8, int(size)))
+            except Exception:
+                pass
+    try:
+        return ImageFont.load_default()
+    except Exception:
+        return None
+
+
+def _tour_text_size(draw, text: str, font) -> tuple[int, int]:
+    try:
+        box = draw.textbbox((0, 0), text, font=font)
+        return box[2] - box[0], box[3] - box[1]
+    except Exception:
+        try:
+            return draw.textsize(text, font=font)
+        except Exception:
+            return len(text) * 7, 12
+
+
+def _tour_fit_text(draw, text: str, font, max_w: int) -> str:
+    text = str(text)
+    if _tour_text_size(draw, text, font)[0] <= max_w:
+        return text
+    while len(text) > 3:
+        text = text[:-2]
+        cand = text + "…"
+        if _tour_text_size(draw, cand, font)[0] <= max_w:
+            return cand
+    return text
+
+
+def _tour_make_avatar(uid: int, name: str, size: int, path: str = "",
+                      eliminated: bool = False, winner: bool = False,
+                      active: bool = True):
+    size = max(24, int(size))
+    ss = size * 4
+    canvas = Image.new("RGBA", (ss, ss), (0, 0, 0, 0))
+    drew = False
+    if path and os.path.exists(path):
+        try:
+            src = Image.open(path).convert("RGBA")
+            src = ImageOps.fit(src, (ss, ss), method=Image.Resampling.LANCZOS,
+                               centering=(0.5, 0.5))
+            if eliminated:
+                gray = ImageOps.grayscale(src).convert("RGBA")
+                tint = Image.new("RGBA", (ss, ss), (80, 0, 0, 110))
+                gray = Image.alpha_composite(gray, tint)
+                src = gray
+            mask = Image.new("L", (ss, ss), 0)
+            ImageDraw.Draw(mask).ellipse((0, 0, ss - 1, ss - 1), fill=255)
+            canvas.paste(src, (0, 0), mask)
+            drew = True
+        except Exception:
+            drew = False
+    if not drew:
+        h = int(hashlib.md5(str(uid).encode()).hexdigest()[:6], 16)
+        col = (40 + h % 70, 40 + (h >> 8) % 80, 90 + (h >> 16) % 90, 255)
+        d0 = ImageDraw.Draw(canvas)
+        d0.ellipse((0, 0, ss - 1, ss - 1), fill=col)
+        initials = "".join([w[0] for w in str(name).replace("_", " ").split()[:2]]).upper() or "?"
+        f = _tour_font(int(size * 0.52), True)
+        tw, th = _tour_text_size(d0, initials, f)
+        d0.text(((ss - tw) / 2, (ss - th) / 2 - size * 0.08), initials, font=f,
+                fill=(235, 245, 255, 255))
+        if eliminated:
+            gray = ImageOps.grayscale(canvas).convert("RGBA")
+            tint = Image.new("RGBA", (ss, ss), (80, 0, 0, 100))
+            canvas = Image.alpha_composite(gray, tint)
+    # Ring
+    d = ImageDraw.Draw(canvas)
+    ring_w = max(3, int(size * 0.09))
+    if eliminated:
+        ring, glow = (210, 45, 45, 255), (255, 70, 70, 70)
+    elif winner:
+        ring, glow = (255, 205, 60, 255), (80, 255, 140, 90)
+    elif active:
+        ring, glow = (55, 220, 255, 255), (55, 220, 255, 80)
+    else:
+        ring, glow = (120, 145, 160, 255), (90, 120, 140, 40)
+    d.ellipse((ring_w, ring_w, ss - ring_w - 1, ss - ring_w - 1),
+              outline=ring, width=ring_w * 2)
+    d.ellipse((ring_w * 3, ring_w * 3, ss - ring_w * 3 - 1, ss - ring_w * 3 - 1),
+              outline=glow, width=max(2, ring_w))
+    if eliminated:
+        x = int(size * 0.72)
+        d.line((ss // 2 - x, ss // 2 - x, ss // 2 + x, ss // 2 + x),
+               fill=(235, 35, 35, 255), width=max(5, int(size * 0.12)))
+        d.line((ss // 2 - x, ss // 2 + x, ss // 2 + x, ss // 2 - x),
+               fill=(235, 35, 35, 255), width=max(5, int(size * 0.12)))
+    return canvas.resize((size, size), Image.Resampling.LANCZOS)
+
+
+def _tour_draw_pokeball(draw, cx: int, cy: int, r: int) -> None:
+    draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(248, 248, 248), outline=(20, 35, 55), width=2)
+    draw.pieslice((cx - r, cy - r, cx + r, cy + r), 180, 360, fill=(220, 35, 45))
+    draw.line((cx - r, cy, cx + r, cy), fill=(20, 35, 55), width=max(2, r // 3))
+    draw.ellipse((cx - r // 3, cy - r // 3, cx + r // 3, cy + r // 3),
+                 fill=(248, 248, 248), outline=(20, 35, 55), width=2)
+
+
+def _tour_generate_bracket(tid: int) -> str:
+    if Image is None:
+        return ""
+    row = _tour_row(tid)
+    if not row:
+        return ""
+    ids = _tour_players(tid)
+    n = max(2, len(ids))
+    counts = _tour_planned_counts(n)
+    rounds_total = len(counts)
+    matches = _tour_matches(tid)
+    by_key = {(int(m["round"]), int(m["slot"])): m for m in matches}
+    amap = _tour_avatar_map(tid)
+
+    W = max(1450, 290 * rounds_total + 120)
+    top = 150
+    footer = 40
+    first_count = counts[0]
+    H = max(750, top + footer + first_count * 138)
+    # Keep Telegram-friendly maximums while remaining crisp.
+    scale = min(1.0, 3800.0 / max(W, H))
+    if scale < 1.0:
+        W, H, top, footer = int(W * scale), int(H * scale), int(top * scale), int(footer * scale)
+
+    img = Image.new("RGB", (W, H), (4, 17, 33))
+    draw = ImageDraw.Draw(img, "RGBA")
+    # Background grid / esports arena glow
+    for x in range(-H, W + H, 56):
+        draw.line((x, 0, x + H, H), fill=(18, 80, 115, 28), width=1)
+    for y in range(0, H, 46):
+        draw.line((0, y, W, y), fill=(30, 90, 130, 16), width=1)
+    for rr in range(max(W, H) // 2, 50, -60):
+        draw.ellipse((W // 2 - rr, H - rr // 2, W // 2 + rr, H + rr // 2),
+                     outline=(20, 110, 150, 10), width=2)
+    draw.rectangle((0, 0, W, 10), fill=(15, 95, 130))
+    draw.rectangle((0, H - 8, W, H), fill=(15, 95, 130))
+
+    # Header
+    title = f"POKERO GRAND CHAMPIONSHIP — {n} PLAYER BRACKET"
+    hf = _tour_font(max(24, int(H * 0.042)), True)
+    tw, th = _tour_text_size(draw, title, hf)
+    draw.text(((W - tw) / 2, 42), title, font=hf, fill=(245, 248, 255))
+    _tour_draw_pokeball(draw, int((W - tw) / 2 - 38), 62, 18)
+    _tour_draw_pokeball(draw, int((W + tw) / 2 + 38), 62, 18)
+    draw.line((45, 108, W - 45, 108), fill=(30, 180, 225, 130), width=2)
+
+    margin = 38
+    col_w = (W - margin * 2) // rounds_total
+    card_w = max(170, col_w - 34)
+    avail_top = top
+    avail_h = H - top - footer
+
+    # Column headers
+    for r in range(1, rounds_total + 1):
+        x0 = margin + (r - 1) * col_w
+        label = _tour_round_label(r, rounds_total, counts[0])
+        if r == rounds_total:
+            label = "GRAND FINALS & CHAMPION"
+        hbox = (x0 + 8, 118, x0 + col_w - 18, 146)
+        draw.rounded_rectangle(hbox, radius=8, fill=(8, 44, 72, 220),
+                               outline=(30, 190, 235, 230), width=2)
+        cf = _tour_font(17, True)
+        ctw, cth = _tour_text_size(draw, label, cf)
+        draw.text((x0 + (col_w - ctw) / 2, 122), label, font=cf, fill=(155, 235, 255))
+
+    def slot_center(r: int, slot: int) -> tuple[int, int]:
+        c = counts[r - 1] if r - 1 < len(counts) else 1
+        y = avail_top + int((slot - 0.5) * avail_h / max(1, c))
+        x = margin + (r - 1) * col_w + col_w // 2
+        return x, y
+
+    # Connectors first (behind cards)
+    for r in range(1, rounds_total):
+        c_prev = counts[r - 1]
+        for slot in range(1, c_prev + 1):
+            nx = slot // 2 + slot % 2
+            x1, y1 = slot_center(r, slot)
+            x2, y2 = slot_center(r + 1, min(nx, counts[r]))
+            x1 += card_w // 2
+            x2 -= card_w // 2
+            midx = (x1 + x2) // 2
+            draw.line((x1, y1, midx, y1), fill=(28, 205, 245, 220), width=3)
+            draw.line((midx, y1, midx, y2), fill=(28, 205, 245, 220), width=3)
+            draw.line((midx, y2, x2, y2), fill=(28, 205, 245, 220), width=3)
+
+    def draw_card(r: int, slot: int) -> None:
+        m = by_key.get((r, slot))
+        cx, cy = slot_center(r, slot)
+        c = counts[r - 1] if r - 1 < len(counts) else 1
+        ch = max(82, min(116, int(avail_h / max(1, c)) - 12))
+        x0, y0 = cx - card_w // 2, cy - ch // 2
+        x1, y1 = cx + card_w // 2, cy + ch // 2
+        draw.rounded_rectangle((x0, y0, x1, y1), radius=10,
+                               fill=(7, 27, 49, 235), outline=(45, 140, 190, 210), width=2)
+        label = _tour_match_label(r, slot, rounds_total)
+        lf = _tour_font(14, True)
+        lw, lh = _tour_text_size(draw, label, lf)
+        draw.text((cx - lw / 2, y0 + 4), label, font=lf, fill=(135, 220, 245))
+        avatar = int(min(52, ch - 44))
+        name_f = _tour_font(max(12, min(18, avatar // 3)), True)
+        p1 = int(m["p1"] or 0) if m else 0
+        p2 = int(m["p2"] or 0) if m else 0
+        winner = int(m["winner"] or 0) if m else 0
+        status = str(m["status"]) if m else "pending"
+        # Source labels for future empty slots
+        if p1 == 0:
+            src1 = max(1, slot * 2 - 1)
+            p1_label = f"WINNER B{src1}"
+        else:
+            p1_label = _tour_name(p1)
+        if p2 == 0:
+            src2 = max(1, slot * 2)
+            p2_label = "BYE" if status in ("bye", "finished") else f"WINNER B{src2}"
+        else:
+            p2_label = _tour_name(p2)
+        for idx, (uid, nm, side) in enumerate([(p1, p1_label, 0), (p2, p2_label, 1)]):
+            px = x0 + card_w * (0.25 if side == 0 else 0.75)
+            cy_av = y0 + 16 + avatar // 2
+            eliminated = bool(status in ("finished", "bye") and winner and uid and uid != winner)
+            win = bool(uid and winner == uid)
+            path = amap.get(str(uid), "") if uid else ""
+            av = _tour_make_avatar(uid or (hash((r, slot, side)) % 999999), nm,
+                                   avatar, path, eliminated=eliminated,
+                                   winner=win, active=not eliminated)
+            img.paste(av, (int(px - avatar / 2), int(cy_av - avatar / 2)), av)
+            col = (255, 105, 105) if eliminated else ((165, 255, 195) if win else (238, 248, 255))
+            txt = _tour_fit_text(draw, nm, name_f, card_w // 2 - 10)
+            tw2, th2 = _tour_text_size(draw, txt, name_f)
+            draw.text((px - tw2 / 2, y0 + 20 + avatar), txt, font=name_f, fill=col)
+        # VS badge
+        vs_r = 18
+        draw.ellipse((cx - vs_r, cy - vs_r + 10, cx + vs_r, cy + vs_r + 10),
+                     fill=(8, 32, 58, 245), outline=(50, 205, 245, 255), width=2)
+        vf = _tour_font(13, True)
+        vw, vh = _tour_text_size(draw, "VS", vf)
+        draw.text((cx - vw / 2, cy - vh / 2 + 10), "VS", font=vf, fill=(140, 235, 255))
+
+    # Future empty cards draw placeholders; actual matches override.
+    for r in range(1, rounds_total + 1):
+        for slot in range(1, counts[r - 1] + 1):
+            draw_card(r, slot)
+
+    # Champion spotlight in final column
+    row = _tour_row(tid) or {}
+    champ = int(row.get("champion") or 0)
+    fx = margin + (rounds_total - 1) * col_w + col_w // 2
+    panel_w = min(card_w, 300)
+    px0, py0 = fx - panel_w // 2, 154
+    px1, py1 = fx + panel_w // 2, 154 + 170
+    # Avoid covering the final card on short brackets.
+    if rounds_total <= 2:
+        py1 = min(py1, H - 200)
+    draw.rounded_rectangle((px0, py0, px1, py1), radius=12,
+                           fill=(44, 30, 5, 225), outline=(255, 200, 55, 255), width=3)
+    cf = _tour_font(23, True)
+    cw, chh = _tour_text_size(draw, "CHAMPION", cf)
+    draw.text((fx - cw / 2, py0 + 10), "CHAMPION", font=cf, fill=(255, 222, 105))
+    crown_y = py0 + 47
+    draw.line((fx - 22, crown_y, fx + 22, crown_y), fill=(255, 215, 80), width=3)
+    draw.polygon([(fx - 22, crown_y), (fx - 14, crown_y - 20), (fx - 4, crown_y - 6),
+                  (fx, crown_y - 25), (fx + 4, crown_y - 6), (fx + 14, crown_y - 20),
+                  (fx + 22, crown_y)], fill=(255, 210, 70))
+    av_sz = 86
+    cname = _tour_name(champ) if champ else "TBD"
+    cpath = amap.get(str(champ), "") if champ else ""
+    cav = _tour_make_avatar(champ or 424242, cname, av_sz, cpath,
+                            eliminated=False, winner=bool(champ), active=True)
+    img.paste(cav, (int(fx - av_sz / 2), int(py0 + 66)), cav)
+    nf = _tour_font(18, True)
+    ntxt = _tour_fit_text(draw, cname, nf, panel_w - 24)
+    nw, nh = _tour_text_size(draw, ntxt, nf)
+    draw.text((fx - nw / 2, py0 + 66 + av_sz + 7), ntxt, font=nf,
+              fill=(255, 235, 165) if champ else (220, 210, 190))
+
+    # Footer
+    ff = _tour_font(15, True)
+    foot = f"TOURNAMENT ID #{tid}  ·  {len(ids)}/{row.get('slots', n)} PLAYERS  ·  WINNER TAKES ALL"
+    fw, fh = _tour_text_size(draw, foot, ff)
+    draw.text(((W - fw) / 2, H - 32), foot, font=ff, fill=(120, 185, 215))
+
+    os.makedirs(_TOUR_BRACKET_DIR, exist_ok=True)
+    path = os.path.join(_TOUR_BRACKET_DIR, f"bracket_{tid}.png")
+    img.save(path, "PNG", optimize=True)
+    return path
+
+
+def _tour_create_round(tid: int, round_no: int, players: list[int]) -> None:
+    players = [int(x) for x in players]
+    random.shuffle(players)
+    conn = _eg_db()
+    now = int(time.time())
+    slot = 1
+    i = 0
+    while i + 1 < len(players):
+        a, b = players[i], players[i + 1]
+        conn.execute(
+            "INSERT INTO eg_tournament_matches(tid,round,slot,p1,p2,winner,status,battle_id,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            (tid, round_no, slot, a, b, 0, "ready", "", now))
+        slot += 1
+        i += 2
+    if i < len(players):
+        p = players[i]
+        conn.execute(
+            "INSERT INTO eg_tournament_matches(tid,round,slot,p1,p2,winner,status,battle_id,created_at,finished_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (tid, round_no, slot, p, 0, p, "bye", "", now, now))
+        slot += 1
+    conn.commit()
+
+
+def _tour_collect_winners(tid: int, round_no: int):
+    ms = [m for m in _tour_matches(tid) if int(m["round"]) == int(round_no)]
+    if not ms:
+        return None
+    if any(str(m["status"]) in ("ready", "active", "pending") for m in ms):
+        return None
+    winners = []
+    for m in ms:
+        if not int(m["winner"] or 0):
+            return None
+        winners.append(int(m["winner"]))
+    return winners
+
+
+def _tour_playable_match(tid: int):
+    ms = _tour_matches(tid)
+    if not ms:
+        return None
+    for m in ms:
+        if str(m["status"]) == "active":
+            return m
+    for m in ms:
+        if str(m["status"]) == "ready":
+            return m
+    return None
+
+
+async def _tour_after_round(tid: int, round_no: int, bot=None):
+    row = _tour_row(tid) or {}
+    if row.get("status") not in ("active",):
+        return None
+    winners = _tour_collect_winners(tid, round_no)
+    if winners is None:
+        return None
+    if len(winners) == 1:
+        await _tour_crown_champion(tid, winners[0], bot)
+        return winners[0]
+    next_round = int(round_no) + 1
+    existing = [m for m in _tour_matches(tid) if int(m["round"]) == next_round]
+    if existing:
+        return None
+    _tour_create_round(tid, next_round, winners)
+    first = _tour_match(tid, next_round, 1)
+    _tour_set(tid, active_match_num=int(first["slot"]) if first else 1,
+              bracket=_tour_bracket_text(tid))
+    # A round made entirely of byes needs to cascade.
+    nxt_winners = _tour_collect_winners(tid, next_round)
+    if nxt_winners is not None:
+        return await _tour_after_round(tid, next_round, bot)
+    return None
+
+
+async def _tour_crown_champion(tid: int, champ_id: int, bot=None) -> None:
+    row = _tour_row(tid)
+    if not row or row.get("status") == "completed":
+        return
+    if not champ_id:
+        return
+    cfg = _eg_tourney_prize_cfg(row.get("prize_json"))
+    cname = _tour_name(champ_id)
+    _tour_set(tid, status="completed", champion=int(champ_id), champion_name=cname,
+              finished_at=int(time.time()), bracket=_tour_bracket_text(tid),
+              active_match_num=0)
+    # Winner takes absolutely everything — no 2nd/3rd place payouts anywhere.
+    try:
+        increment_user(int(champ_id), eg_title="Grand Champion")
+    except Exception as e:
+        logger.error(f"[TOUR CHAMPION] title failed: {e}")
+    granted = ""
+    try:
+        if cfg:
+            granted = await _eg_grant_tourney_prize(int(champ_id), cfg)
+        else:
+            inc = int(row.get("prize") or 0)
+            if inc:
+                increment_user(int(champ_id), rorupee=inc)
+                granted = f"💰 {inc:,} RoRupees"
+            increment_user(int(champ_id), master_ball=3)
+            granted = (granted + "\n🔴 Master Ball ×3").strip()
+    except Exception as e:
+        logger.error(f"[TOUR CHAMPION] prize grant failed: {e}")
+    chat_id = int(row.get("chat_id") or PokeRo_GROUP_ID)
+    try:
+        path = _tour_generate_bracket(tid)
+        caption = (f"👑 <b>{row.get('name')} — CHAMPION!</b>\n\n"
+                   f"🏆 <b>{cname}</b> has won the tournament!\n"
+                   f"<i>Winner takes all — 1st place only.</i>\n\n"
+                   f"{granted or _eg_prize_summary(cfg, int(row.get('prize') or 0))}")
+        if path and bot:
+            with open(path, "rb") as fh:
+                sent = await bot.send_photo(chat_id=chat_id, photo=fh, caption=caption[:1024],
+                                            parse_mode="HTML")
+                _tour_set(tid, bracket_msg_id=int(getattr(sent, "message_id", 0) or 0))
+        elif bot:
+            await bot.send_message(chat_id=chat_id, text=caption, parse_mode="HTML")
+    except Exception as e:
+        logger.error(f"[TOUR CHAMPION] announce failed: {e}")
+
+
+_SECRET_BOOST_CACHE = {}
+
+
+def _secret_boost_get(uid: int):
+    uid = int(uid)
+    now = int(time.time())
+    hit = _SECRET_BOOST_CACHE.get(uid)
+    if hit and now - hit[0] < 60:
+        return hit[1]
+    try:
+        _eg_init()
+        row = _eg_db().execute(
+            "SELECT multiplier,level,iv,ev,roster,active FROM eg_secret_boost WHERE user_id=?",
+            (uid,)).fetchone()
+        val = None
+        if row and int(row[5] or 0):
+            val = {"mult": float(row[0] or 3.0), "level": int(row[1] or 150),
+                   "iv": int(row[2] or 99), "ev": int(row[3] or 150),
+                   "roster": int(row[4] or 12)}
+    except Exception:
+        val = None
+    _SECRET_BOOST_CACHE[uid] = (now, val)
+    return val
+
+
+def _secret_boost_set(uid: int, active: bool, mult: float = 3.0) -> None:
+    _eg_init()
+    conn = _eg_db()
+    conn.execute(
+        "INSERT INTO eg_secret_boost(user_id,multiplier,level,iv,ev,roster,active,updated_at) "
+        "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET "
+        "multiplier=excluded.multiplier,level=excluded.level,iv=excluded.iv,ev=excluded.ev,"
+        "roster=excluded.roster,active=excluded.active,updated_at=excluded.updated_at",
+        (int(uid), float(mult), 150, 99, 150, 12, 1 if active else 0, int(time.time())))
+    conn.commit()
+    _SECRET_BOOST_CACHE.pop(int(uid), None)
+
+
+def _tour_power(uid: int) -> int:
+    try:
+        conn = _eg_db()
+        r = conn.execute("SELECT COALESCE(SUM(level),0) FROM (SELECT level FROM user_pokemon WHERE user_id=? ORDER BY level DESC LIMIT 6)",
+                         (int(uid),)).fetchone()
+        return int(r[0] or 0)
+    except Exception:
+        return 0
+
+
+def _tour_settle_bets(m: dict, winner_id: int, bot=None, chat_id: int = 0) -> None:
+    try:
+        bets = json.loads(m.get("bets_json") or "[]")
+    except Exception:
+        bets = []
+    if not isinstance(bets, list) or not bets:
+        return
+    win_bets = [b for b in bets if int(b.get("pick") or 0) == int(winner_id)]
+    lose_pot = sum(int(b.get("amount") or 0) for b in bets if int(b.get("pick") or 0) != int(winner_id))
+    win_pot = sum(int(b.get("amount") or 0) for b in win_bets)
+    if not win_bets:
+        for b in bets:
+            try:
+                increment_user(int(b["user_id"]), rorupee=int(b.get("amount") or 0))
+            except Exception:
+                pass
+        return
+    lines = []
+    for b in win_bets:
+        stake = int(b.get("amount") or 0)
+        share = int(round(stake + (lose_pot * stake / win_pot))) if win_pot else stake
+        try:
+            increment_user(int(b["user_id"]), rorupee=share)
+            lines.append(f"• {_tour_name(int(b['user_id']))}: +{share:,}₹")
+        except Exception:
+            pass
+    if lines and bot and chat_id:
+        try:
+            asyncio.create_task(bot.send_message(
+                chat_id=chat_id,
+                text="🎰 <b>PREDICTION PAYOUT</b>\n" + "\n".join(lines),
+                parse_mode="HTML"))
+        except Exception:
+            pass
+
+
+async def _tour_finish_match(tid: int, match_no: int, winner_id: int, bot=None,
+                             mvp: str = "", reason: str = "") -> bool:
+    matches = _tour_matches(tid)
+    m = next((x for x in matches if int(x["slot"]) == int(match_no) and
+              str(x["status"]) in ("ready", "active")), None)
+    if not m:
+        # allow slot lookup across rounds if caller only has slot
+        m = next((x for x in matches if str(x["status"]) in ("ready", "active")), None)
+    if not m:
+        return False
+    p1, p2 = int(m["p1"] or 0), int(m["p2"] or 0)
+    if int(winner_id) not in (p1, p2):
+        return False
+    loser_id = p2 if int(winner_id) == p1 else p1
+    _tour_settle_bets(m, int(winner_id), bot, int((_tour_row(tid) or {}).get("chat_id") or 0))
+    conn = _eg_db()
+    conn.execute("UPDATE eg_tournament_matches SET winner=?,status='finished',mvp=?,finished_at=? WHERE id=?",
+                 (int(winner_id), mvp or "", int(time.time()), int(m["id"])))
+    conn.commit()
+    _tour_set(tid, bracket=_tour_bracket_text(tid), active_match_num=0)
+    row = _tour_row(tid) or {}
+    chat_id = int(row.get("chat_id") or PokeRo_GROUP_ID)
+    win_name, lose_name = _tour_name(int(winner_id)), _tour_name(loser_id)
+    upset = _tour_power(int(winner_id)) < _tour_power(loser_id)
+    round_no = int(m["round"])
+    current_round_done = _tour_collect_winners(tid, round_no) is not None
+    champ = await _tour_after_round(tid, round_no, bot) if current_round_done else None
+    if champ:
+        return True
+    try:
+        path = _tour_generate_bracket(tid)
+        caption = (f"✅ <b>TOURNAMENT BATTLE {match_no} RESULT</b>\n\n"
+                   f"🏆 <b>{win_name}</b> defeated <b>{lose_name}</b>"
+                   + (f"\n{reason}" if reason else "")
+                   + (f"\n\n⚡ <b>MVP Pokémon:</b> {mvp}" if mvp else "")
+                   + ("\n\n🚨 <b>UPSET ALERT!</b> The underdog advances!" if upset else ""))
+        if path and bot:
+            with open(path, "rb") as fh:
+                sent = await bot.send_photo(chat_id=chat_id, photo=fh, caption=caption[:1024],
+                                            parse_mode="HTML")
+                _tour_set(tid, bracket_msg_id=int(getattr(sent, "message_id", 0) or 0))
+        elif bot:
+            await bot.send_message(chat_id=chat_id, text=caption + "\n\n" + _tour_bracket_text(tid),
+                                   parse_mode="HTML")
+    except Exception as e:
+        logger.error(f"[TOUR RESULT] bracket send failed: {e}")
+    return True
+
+
+async def _eg_tourney_on_battle_end(battle_id: str, winner_id: int, bot=None) -> None:
+    m = _tour_match_by_battle(battle_id)
+    if not m or str(m["status"]) not in ("active", "ready"):
+        return
+    tid = int(m["tid"])
+    data = _nc_load(battle_id) or {}
+    bs = data.get("battle_state", {}) if data else {}
+    p1, p2 = int(m["p1"] or 0), int(m["p2"] or 0)
+    mvp = ""
+    try:
+        team = bs.get("team1" if int(winner_id) == p1 else "team2") or []
+        idx = bs.get("active1" if int(winner_id) == p1 else "active2", 0)
+        if team and 0 <= int(idx) < len(team):
+            mvp = str(team[int(idx)].get("name") or "")
+    except Exception:
+        mvp = ""
+    await _tour_finish_match(tid, int(m["slot"]), int(winner_id), bot, mvp=mvp)
+
+
+async def _tour_accept_timeout(tid: int, match_no: int, battle_id: str, bot) -> None:
+    await asyncio.sleep(_TOUR_ACCEPT_SECONDS)
+    m = next((x for x in _tour_matches(tid) if int(x["slot"]) == int(match_no) and
+              str(x["status"]) == "active"), None)
+    if not m or str(m.get("battle_id") or "") != battle_id:
+        return
+    data = _nc_load(battle_id)
+    if data and data.get("status") in ("selecting", "battle", "finished"):
+        return
+    p1 = int(m["p1"] or 0)
+    try:
+        _nc_delete(battle_id)
+    except Exception:
+        pass
+    try:
+        await _tour_finish_match(tid, match_no, p1, bot, reason="⏳ Opponent did not accept in time.")
+    except Exception as e:
+        logger.error(f"[TOUR ACCEPT TIMEOUT] {e}")
+
+
+def _tour_cancel_battle(battle_id: str) -> None:
+    if not battle_id:
+        return
+    try:
+        _nc_cancel_timeout(battle_id)
+    except Exception:
+        pass
+    try:
+        b = _nc_load(battle_id)
+        if b:
+            b["status"] = "finished"
+            _nc_save(battle_id, b)
+            _clear_battle_lock(b["p1_id"])
+            _clear_battle_lock(b["p2_id"])
+        _nc_delete(battle_id)
+    except Exception:
+        pass
+
+
+def _tour_challenge_keyboard(tid: int, match_no: int, battle_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔥 Accept Duel Challenge", callback_data=f"nc_accept:{battle_id}")],
+        [InlineKeyboardButton("🏳️ Forfeit Match", callback_data=f"egtourney:forfeit:{tid}:{match_no}")],
+        [InlineKeyboardButton("💰 Bet 500₹ on Player 1", callback_data=f"egtourney:bet:{tid}:{match_no}:1"),
+         InlineKeyboardButton("💰 Bet 500₹ on Player 2", callback_data=f"egtourney:bet:{tid}:{match_no}:2")],
+        [InlineKeyboardButton("📊 View Bracket", callback_data=f"egtourney:bracket:{tid}")],
+    ])
+
+
+def _tour_registration_text(tid: int) -> str:
+    row = _tour_row(tid)
+    if not row:
+        return "No tournament."
+    ids = _tour_players(tid)
+    cfg = _eg_tourney_prize_cfg(row.get("prize_json"))
+    status = str(row.get("status") or "").upper()
+    return (
+        f"🏆 <b>{row.get('name')}</b>\n"
+        f"<b>Status:</b> {status}\n"
+        f"<b>Format:</b> {row.get('format')}\n"
+        f"<b>Slots:</b> {len(ids)}/{row.get('slots')} · <b>Entry:</b> {int(row.get('fee') or 0):,} ₹\n\n"
+        f"<b>🏆 WINNER-TAKES-ALL PRIZE POOL</b>\n{_eg_prize_summary(cfg, int(row.get('prize') or 0))}\n\n"
+        "<i>Only the 1st place Champion receives the prize pool.</i>"
+    )
+
+
+def _tour_registration_keyboard(tid: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("⚔️ Join Tournament", callback_data=f"egtourney:join:{tid}"),
+         InlineKeyboardButton("❌ Leave", callback_data=f"egtourney:leave:{tid}")],
+        [InlineKeyboardButton("📋 View Prizes & Rules", callback_data=f"egtourney:prizes:{tid}"),
+         InlineKeyboardButton("🔄 Refresh", callback_data=f"egtourney:view:{tid}")],
+        [InlineKeyboardButton("🚀 Start Tournament (Admin)", callback_data=f"egtourney:start:{tid}")],
+    ])
+
+
+def _tour_create_registration(name: str, slots: int, fee: int, prize: int,
+                              chat_id: int, host_id: int,
+                              fmt: str = "Open Tier · 6v6") -> int:
+    _eg_init()
+    conn = _eg_db()
+    cur = conn.execute(
+        "INSERT INTO eg_tournaments(name,status,slots,fee,prize,players,created_at,prize_json,"
+        "chat_id,host_id,format,entry_paid) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        (name, "registering", int(slots), int(fee), int(prize), "", int(time.time()),
+         "{}", int(chat_id or 0), int(host_id or 0), fmt, ""))
+    conn.commit()
+    return int(cur.lastrowid)
+
+
+async def _tour_start(tid: int, bot, chat_id: int | None = None):
+    row = _tour_row(tid)
+    if not row:
+        return False, "Tournament not found."
+    if row.get("status") != "registering":
+        if row.get("status") == "active":
+            return False, "Tournament already started — use /tourbattle to run the next duel."
+        return False, "No tournament in registration."
+    ids = _tour_players(tid)
+    if len(ids) < 2:
+        return False, "Need at least 2 registered players."
+    chat_id = int(chat_id or row.get("chat_id") or PokeRo_GROUP_ID)
+    random.shuffle(ids)
+    conn = _eg_db()
+    conn.execute("DELETE FROM eg_tournament_matches WHERE tid=?", (tid,))
+    conn.commit()
+    _tour_create_round(tid, 1, ids)
+    _tour_set(tid, status="active", active_match_num=1, champion=0, champion_name="",
+              chat_id=chat_id, bracket=_tour_bracket_text(tid), finished_at=0)
+    await _tour_cache_avatars(bot, tid)
+    text = (f"🚀 <b>{row.get('name')} — TOURNAMENT STARTED!</b>\n"
+            f"{len(ids)} trainers · brackets randomized.\n\n"
+            "Use /tourbattle to begin the current duel in strict order.\n"
+            "Winner takes all — only the Champion is paid.")
+    try:
+        path = _tour_generate_bracket(tid)
+        if path and bot:
+            with open(path, "rb") as fh:
+                sent = await bot.send_photo(chat_id=chat_id, photo=fh,
+                                            caption=(text + "\n\n" + _tour_bracket_text(tid))[:1024],
+                                            parse_mode="HTML")
+                _tour_set(tid, bracket_msg_id=int(getattr(sent, "message_id", 0) or 0))
+        elif bot:
+            await bot.send_message(chat_id=chat_id, text=text + "\n\n" + _tour_bracket_text(tid),
+                                   parse_mode="HTML")
+    except Exception as e:
+        logger.error(f"[TOUR START] bracket failed: {e}")
+    return True, text
+
+
 def _eg_tourney_text():
     row = _eg_current_tourney()
     if not row:
@@ -41497,13 +42481,19 @@ def _eg_tourney_text():
     tid, name, status, slots, fee, prize, players, bracket, champ, created, prize_json = row
     plist = [int(x) for x in (players or "").split(",") if x.strip().isdigit()]
     cfg = _eg_tourney_prize_cfg(prize_json)
-    lines = [f"⚔️ <b>{name}</b>", f"Status: <b>{status}</b>", f"Slots: <b>{len(plist)}/{slots}</b>",
-             f"Entry: <b>{fee:,}</b> 💶", "\n🏆 <b>PRIZE POOL</b>", _eg_prize_summary(cfg, prize)]
+    lines = [f"⚔️ <b>{name}</b>", f"Status: <b>{str(status).upper()}</b>",
+             f"Slots: <b>{len(plist)}/{slots}</b>", f"Entry: <b>{fee:,}</b> 💶",
+             "\n🏆 <b>WINNER-TAKES-ALL PRIZE POOL</b>", _eg_prize_summary(cfg, prize)]
     if champ:
         cname = (get_user(int(champ)) or {}).get("trainer_name") or str(champ)
         lines.append(f"\n🏆 Champion: <b>{cname}</b>")
-    if bracket:
-        lines.append("\n<b>Bracket</b>\n" + bracket[:3500])
+    bt = _tour_bracket_text(tid)
+    if bt:
+        lines.append("\n<b>Bracket</b>\n" + bt[:3500])
+    elif bracket:
+        lines.append("\n<b>Bracket</b>\n" + str(bracket)[:3500])
+    if status == "active":
+        lines.append("\nRun /tourbattle for the next duel in strict order.")
     return "\n".join(lines)
 
 
@@ -41511,8 +42501,14 @@ def _eg_tourney_keyboard():
     row = _eg_current_tourney()
     if not row:
         return None
-    return InlineKeyboardMarkup([[InlineKeyboardButton("⚔️ Join Tournament", callback_data=f"egtourney:join:{row[0]}")],
-                                 [InlineKeyboardButton("🔄 Refresh", callback_data="egtourney:view:0")]])
+    if row[2] == "registering":
+        return _tour_registration_keyboard(int(row[0]))
+    if row[2] == "active":
+        return InlineKeyboardMarkup([
+            [InlineKeyboardButton("⚔️ Next Tournament Battle", callback_data=f"egtourney:bracket:{row[0]}")],
+            [InlineKeyboardButton("🔄 Refresh", callback_data="egtourney:view:0")],
+        ])
+    return InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Refresh", callback_data="egtourney:view:0")]])
 
 
 async def tourneyprize_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -41668,7 +42664,14 @@ async def tourneyprize_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 
 async def tournament_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(_eg_tourney_text(), reply_markup=_eg_tourney_keyboard(), parse_mode="HTML")
+    row = _eg_current_tourney()
+    if row and row[2] == "registering":
+        await update.message.reply_text(_tour_registration_text(int(row[0])),
+                                        reply_markup=_tour_registration_keyboard(int(row[0])),
+                                        parse_mode="HTML")
+        return
+    await update.message.reply_text(_eg_tourney_text(), reply_markup=_eg_tourney_keyboard(),
+                                    parse_mode="HTML")
 
 
 async def hosttourney_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -41676,33 +42679,62 @@ async def hosttourney_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if not _ap_is_admin(update.effective_user.id):
         await update.message.reply_text("❌ Admin only.")
         return
-    if (pending := _eg_current_tourney()) and pending[2] in ("registering", "active"):
-        await update.message.reply_text("Finish or end the current tournament first.")
+    if _tour_latest_open() and _tour_latest_open().get("status") in ("registering", "active"):
+        await update.message.reply_text("Finish or cancel the current tournament first (/tourcancel).")
         return
     if len(context.args) < 3:
-        await update.message.reply_text("Usage: /hosttourney <name> <slots 8/16/32/64> <fee> [prize]")
+        await update.message.reply_text(
+            "🏁 <b>HOST A TOURNAMENT</b>\n\n"
+            "Usage: <code>/hosttourney Name | slots | fee | prize</code>\n"
+            "Example: <code>/hosttourney Grand Championship | 8 | 1000 | 200000</code>\n\n"
+            "Slots: any size from 2 to 64 (4, 6, 8, 16, 32 all supported).\n"
+            "Fee/prize are in RoRupees. Use /tourneyprize to add Pokémon, crystals, TMs, tutors, items and more.\n"
+            "The tournament is saved to the database immediately.",
+            parse_mode="HTML")
         return
+    raw = " ".join(context.args)
     nums = []
-    rest = list(context.args)
-    while rest and rest[-1].isdigit() and len(nums) < 3:
-        nums.insert(0, int(rest.pop()))
-    if len(nums) < 2:
-        await update.message.reply_text("Usage: /hosttourney <name> <slots 8/16/32/64> <fee> [prize]")
+    rest = []
+    if "|" in raw:
+        parts = [x.strip() for x in raw.split("|")]
+        if len(parts) < 3:
+            await update.message.reply_text("Usage: /hosttourney Name | slots | fee | prize")
+            return
+        name = parts[0] or "Grand Championship"
+        try:
+            slots = int(parts[1])
+            fee = int(parts[2])
+            prize = int(parts[3]) if len(parts) > 3 and parts[3] else fee * slots + 50000
+        except ValueError:
+            await update.message.reply_text("Slots, fee and prize must be numbers.")
+            return
+    else:
+        rest = list(context.args)
+        while rest and rest[-1].isdigit() and len(nums) < 3:
+            nums.insert(0, int(rest.pop()))
+        if len(nums) < 2:
+            await update.message.reply_text("Usage: /hosttourney Name | slots | fee | prize")
+            return
+        slots, fee = int(nums[0]), int(nums[1])
+        prize = int(nums[2]) if len(nums) >= 3 else fee * slots + 50000
+        name = " ".join(rest).strip() or "Grand Championship"
+    if slots < 2 or slots > 64:
+        await update.message.reply_text("Slots must be between 2 and 64.")
         return
-    slots, fee = nums[0], nums[1]
-    explicit_prize = nums[2] if len(nums) >= 3 else None
-    name = " ".join(rest).strip() or "Grand Championship"
-    if slots not in (8, 16, 32, 64):
-        await update.message.reply_text("Slots must be 8, 16, 32 or 64.")
+    if fee < 0 or prize < 0:
+        await update.message.reply_text("Fee and prize must be positive numbers.")
         return
-    prize = explicit_prize if explicit_prize is not None else fee * slots + 50000
-    conn = _eg_db()
-    conn.execute("INSERT INTO eg_tournaments(name,status,slots,fee,prize,players,created_at,prize_json) VALUES(?,?,?,?,?,?,?,?)",
-                 (name, "registering", slots, fee, prize, "", int(time.time()), "{}"))
-    conn.commit()
-    await update.message.reply_text(f"⚔️ <b>{name}</b> registration open! {slots} slots · fee {fee:,} 💶\n"
-                                    f"🏆 Base prize: {prize:,} 💶\nJoin: /tournament\n"
-                                    "Admins: customize with /tourneyprize", parse_mode="HTML")
+    chat_id = int(update.effective_chat.id) if update.effective_chat else int(update.effective_user.id)
+    tid = _tour_create_registration(name, slots, fee, prize, chat_id,
+                                    update.effective_user.id, "Open Tier · 6v6")
+    text = _tour_registration_text(tid)
+    kb = _tour_registration_keyboard(tid)
+    try:
+        sent = await context.bot.send_message(chat_id=chat_id, text=text,
+                                              reply_markup=kb, parse_mode="HTML")
+        _tour_set(tid, reg_msg_id=int(getattr(sent, "message_id", 0) or 0))
+    except Exception:
+        await update.message.reply_text(text, reply_markup=kb, parse_mode="HTML")
 
 
 async def starttourney_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -41710,101 +42742,480 @@ async def starttourney_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not _ap_is_admin(update.effective_user.id):
         await update.message.reply_text("❌ Admin only.")
         return
-    row = _eg_current_tourney()
-    if not row or row[2] != "registering":
-        await update.message.reply_text("No tournament in registration.")
+    _chat = getattr(update, "effective_chat", None)
+    chat_id = int(_chat.id) if _chat else int(update.effective_user.id)
+    row = _tour_latest_open(chat_id) or _tour_latest_open()
+    if not row:
+        latest = _eg_current_tourney()
+        if latest and latest[2] == "active":
+            await update.message.reply_text("Tournament already started — use /tourbattle.")
+        else:
+            await update.message.reply_text("No tournament in registration.")
         return
-    tid, name, status, slots, fee, prize, players, bracket, champ, created, prize_json = row
-    ids = [int(x) for x in (players or "").split(",") if x.strip().isdigit()]
-    if len(ids) < 2:
-        await update.message.reply_text("Need at least 2 players.")
+    if row.get("status") == "active":
+        await update.message.reply_text("Tournament already started — use /tourbattle.")
         return
-    random.shuffle(ids)
-    conn = _eg_db()
-    rounds = []
-    rnd = 1
-    while len(ids) > 1:
-        nxt = []
-        pairs = []
-        i = 0
-        while i + 1 < len(ids):
-            a, b = ids[i], ids[i + 1]
-            wa = (get_user(a) or {}).get("trainer_name") or str(a)
-            wb = (get_user(b) or {}).get("trainer_name") or str(b)
-            pa = conn.execute("SELECT COALESCE(SUM(level),0) FROM user_pokemon WHERE user_id=?", (a,)).fetchone()[0] or 1
-            pb = conn.execute("SELECT COALESCE(SUM(level),0) FROM user_pokemon WHERE user_id=?", (b,)).fetchone()[0] or 1
-            winner = a if random.random() < pa / max(1, pa + pb) else b
-            nxt.append(winner)
-            pairs.append(f"{wa} vs {wb} → <b>{(get_user(winner) or {}).get('trainer_name') or winner}</b>")
-            i += 2
-        if i < len(ids):
-            nxt.append(ids[i])
-            pairs.append(f"{(get_user(ids[i]) or {}).get('trainer_name') or ids[i]} — bye")
-        rounds.append(f"<b>Round {rnd}</b>\n" + "\n".join(pairs))
-        ids = nxt
-        rnd += 1
-    champ_id = ids[0]
-    cfg = _eg_tourney_prize_cfg(prize_json)
-    conn.execute("UPDATE eg_tournaments SET status='completed', champion=?, bracket=? WHERE id=?",
-                 (champ_id, "\n\n".join(rounds), tid))
-    conn.commit()
-    base_rupees = int(cfg.get("rupees", prize) or 0)
-    increment_user(champ_id, rorupee=base_rupees, eg_title="Grand Champion")
-    if cfg:
-        try:
-            await _eg_grant_tourney_prize(champ_id, cfg)
-        except Exception as e:
-            logger.error(f"[TOURNEY] prize grant failed: {e}")
-    else:
-        increment_user(champ_id, master_ball=3)
-    cname = (get_user(champ_id) or {}).get("trainer_name") or str(champ_id)
-    text = (f"🏆 <b>{name} — CHAMPION!</b>\n👑 {cname}\n\n"
-            f"{_eg_prize_summary(cfg, prize)}\n\nGrand Champion title awarded!")
-    await update.message.reply_text(text, parse_mode="HTML")
+    ok, msg = await _tour_start(int(row["id"]), context.bot, chat_id=chat_id or int(row.get("chat_id") or 0))
+    if not ok:
+        await update.message.reply_text(msg)
+        return
     try:
-        await context.bot.send_message(chat_id=PokeRo_GROUP_ID, text=text, parse_mode="HTML")
+        await update.message.reply_text(msg, parse_mode="HTML")
     except Exception:
         pass
 
 
 async def bracket_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(_eg_tourney_text(), parse_mode="HTML")
+    row = _eg_current_tourney()
+    if not row:
+        await update.message.reply_text("No tournament yet.")
+        return
+    try:
+        path = _tour_generate_bracket(int(row[0]))
+        caption = f"🏆 <b>{row[1]}</b>\n\n{_tour_bracket_text(int(row[0]))}"
+        if update.effective_chat is None:
+            return
+        if path:
+            with open(path, "rb") as fh:
+                await context.bot.send_photo(chat_id=update.effective_chat.id, photo=fh,
+                                             caption=caption[:1024], parse_mode="HTML")
+        else:
+            await update.message.reply_text(caption, parse_mode="HTML")
+    except Exception as e:
+        logger.error(f"[TOUR BRACKET CMD] {e}")
+        await update.message.reply_text(_eg_tourney_text(), parse_mode="HTML")
+
+
+async def tourbattle_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    _eg_init()
+    user = update.effective_user
+    chat_id = int(update.effective_chat.id) if update.effective_chat else int(user.id)
+    row = _tour_latest_open(chat_id) or _tour_latest_open()
+    if not row or row.get("status") != "active":
+        latest = _eg_current_tourney()
+        if latest and latest[2] == "completed":
+            await update.message.reply_text("Tournament is already complete. 🏆")
+        else:
+            await update.message.reply_text("No active tournament. Start one with /starttourney first.")
+        return
+    tid = int(row["id"])
+    m = _tour_playable_match(tid)
+    if not m:
+        # Recovery path after restart: if a round is fully resolved but the next
+        # round was never created, advance it now.
+        rounds = sorted({int(x["round"]) for x in _tour_matches(tid)})
+        for _r in rounds:
+            if _tour_collect_winners(tid, _r) is not None:
+                await _tour_after_round(tid, _r, context.bot)
+                break
+        m = _tour_playable_match(tid)
+    if not m:
+        latest = _eg_current_tourney()
+        if latest and latest[2] == "completed":
+            await update.message.reply_text("🏆 Tournament complete. Use /bracket to view the champion.")
+        else:
+            await update.message.reply_text("No battle is ready right now. Use /bracket to inspect the bracket.")
+        return
+    p1, p2 = int(m["p1"] or 0), int(m["p2"] or 0)
+    if str(m["status"]) == "active":
+        bid = str(m.get("battle_id") or "")
+        data = _nc_load(bid) if bid else None
+        if data and data.get("status") == "pending":
+            await update.message.reply_text(
+                "⚠️ This duel is already waiting for acceptance. Check the latest challenge card.")
+        elif data and data.get("status") in ("selecting", "battle"):
+            await update.message.reply_text("⚔️ This tournament battle is already in progress.")
+        else:
+            await update.message.reply_text("⚠️ This match is locked. An admin can use /tourskip to force-advance.")
+        return
+    if not _ap_is_admin(user.id) and int(user.id) not in (p1, p2):
+        await update.message.reply_text("Only the two scheduled fighters or an admin can start this battle.")
+        return
+    if not p1 or not p2:
+        await update.message.reply_text("This match is not ready yet.")
+        return
+    battle_id = "tour" + uuid.uuid4().hex[:18]
+    _nc_create(battle_id, p1, _tour_name(p1), p2, _tour_name(p2), chat_id, 0)
+    data = _nc_load(battle_id)
+    if not data:
+        await update.message.reply_text("Could not create the battle. Try again.")
+        return
+    data["settings"].update({"mode": "Open", "size": 6, "switch": True,
+                             "status_effects": True, "weather": True, "dynamax": False})
+    data["battle_state"]["tournament"] = {
+        "tid": tid, "match_no": int(m["slot"]), "round": int(m["round"])}
+    data["battle_state"]["p1_ready"] = True
+    data["chat_id"] = chat_id
+    _nc_save(battle_id, data)
+    conn = _eg_db()
+    conn.execute(
+        "UPDATE eg_tournament_matches SET status='active',battle_id=?,started_at=?,"
+        "bet_deadline=? WHERE id=?",
+        (battle_id, int(time.time()), int(time.time()) + 45, int(m["id"])))
+    conn.commit()
+    _tour_set(tid, active_match_num=int(m["slot"]))
+    total_rounds = len(_tour_planned_counts(max(2, len(_tour_players(tid)))))
+    label = _tour_match_label(int(m["round"]), int(m["slot"]), total_rounds)
+    text = (
+        f"⚔️ <b>TOURNAMENT {label} — {_tour_handle(p1)} VS {_tour_handle(p2)}</b>\n\n"
+        f"🏟 <b>{row.get('name')}</b>\n"
+        f"📜 Format: <b>{row.get('format')}</b>\n"
+        f"🥊 {_tour_name(p1)} vs {_tour_name(p2)}\n\n"
+        f"🎰 <b>Crowd betting is OPEN for 45 seconds.</b>\n"
+        f"Bet {_TOUR_BET_AMOUNT:,}₹ on who advances. Winners split the losing pot!\n\n"
+        "The challenged fighter must press <b>Accept Duel Challenge</b>. "
+        f"Auto-forfeit if not accepted in {_TOUR_ACCEPT_SECONDS // 60} minutes."
+    )
+    try:
+        sent = await context.bot.send_message(chat_id=chat_id, text=text,
+                                              reply_markup=_tour_challenge_keyboard(tid, int(m["slot"]), battle_id),
+                                              parse_mode="HTML")
+        data["message_id"] = sent.message_id
+        _nc_save(battle_id, data)
+    except Exception as e:
+        logger.error(f"[TOUR BATTLE] challenge send failed: {e}")
+        await update.message.reply_text(text, reply_markup=_tour_challenge_keyboard(tid, int(m["slot"]), battle_id),
+                                        parse_mode="HTML")
+    key = f"{tid}:{int(m['slot'])}"
+    old = _TOUR_TASKS.pop(key, None)
+    if old:
+        old.cancel()
+    _TOUR_TASKS[key] = asyncio.create_task(
+        _tour_accept_timeout(tid, int(m["slot"]), battle_id, context.bot))
+    if chat_id != (update.effective_chat.id if update.effective_chat else chat_id):
+        await update.message.reply_text("⚔️ Challenge posted in the tournament chat.")
+
+
+async def secretboost_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if int(user.id) not in OWNER_IDS:
+        return
+    target = None
+    mode = "on"
+    if context.args:
+        tok = context.args[0].lstrip("@").lower()
+        if tok in ("off", "disable", "remove"):
+            mode = "off"
+            if len(context.args) > 1:
+                try:
+                    target = int(context.args[1].lstrip("@"))
+                except ValueError:
+                    target = None
+        else:
+            try:
+                target = int(tok)
+            except ValueError:
+                target = None
+    if target is None and update.message.reply_to_message:
+        target = int(update.message.reply_to_message.from_user.id)
+    if target is None:
+        await update.message.reply_text("Usage: /secretboost <user_id|off> (or reply to the trainer).")
+        return
+    _secret_boost_set(target, mode == "on")
+    await update.message.reply_text(
+        f"✅ Secret boost {'enabled' if mode == 'on' else 'disabled'} for {_tour_name(target)}.")
+
+
+async def tourskip_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    _eg_init()
+    if not _ap_is_admin(update.effective_user.id):
+        await update.message.reply_text("❌ Admin only.")
+        return
+    row = _tour_latest_open() or _eg_current_tourney()
+    if not row:
+        await update.message.reply_text("No tournament.")
+        return
+    tid = int(row["id"]) if isinstance(row, dict) else int(row[0])
+    m = _tour_playable_match(tid)
+    if not m:
+        await update.message.reply_text("No active or ready match to skip.")
+        return
+    p1, p2 = int(m["p1"] or 0), int(m["p2"] or 0)
+    winner = p1
+    if context.args:
+        tok = context.args[0].lower().lstrip("@")
+        if tok in ("2", "p2", _tour_name(p2).lower(), _tour_handle(p2).lstrip("@").lower()):
+            winner = p2
+        elif tok in ("1", "p1", _tour_name(p1).lower(), _tour_handle(p1).lstrip("@").lower()):
+            winner = p1
+        elif tok.isdigit() and int(tok) in (p1, p2):
+            winner = int(tok)
+        else:
+            await update.message.reply_text(
+                f"Usage: /tourskip 1 or /tourskip 2 (or user ID).\n{_tour_name(p1)} vs {_tour_name(p2)}")
+            return
+    _tour_cancel_battle(str(m.get("battle_id") or ""))
+    ok = await _tour_finish_match(tid, int(m["slot"]), winner, context.bot,
+                                  reason="🛠 Admin force-advance (/tourskip).")
+    if not ok:
+        await update.message.reply_text("Could not advance this match.")
+        return
+    await update.message.reply_text(f"✅ Advanced: {_tour_name(winner)} wins the match.")
+
+
+async def tourcancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    _eg_init()
+    if not _ap_is_admin(update.effective_user.id):
+        await update.message.reply_text("❌ Admin only.")
+        return
+    row = _tour_latest_open() or _eg_current_tourney()
+    if not row:
+        await update.message.reply_text("No tournament to cancel.")
+        return
+    tid = int(row["id"]) if isinstance(row, dict) else int(row[0])
+    data = _tour_row(tid) or {}
+    if data.get("status") not in ("registering", "active"):
+        await update.message.reply_text("This tournament is not open.")
+        return
+    paid = set(_tour_paid(tid))
+    fee = int(data.get("fee") or 0)
+    refunded = []
+    if fee > 0:
+        for uid in _tour_players(tid):
+            if uid in paid:
+                try:
+                    increment_user(uid, rorupee=fee)
+                    refunded.append(_tour_name(uid))
+                except Exception:
+                    pass
+    for m in _tour_matches(tid):
+        _tour_cancel_battle(str(m.get("battle_id") or ""))
+    _tour_set(tid, status="cancelled", active_match_num=0, finished_at=int(time.time()))
+    txt = f"⏹ <b>{data.get('name')}</b> cancelled."
+    if refunded:
+        txt += f"\n💶 Entry fees refunded to {len(refunded)} trainer(s)."
+    await update.message.reply_text(txt, parse_mode="HTML")
+    chat_id = int(data.get("chat_id") or 0)
+    if chat_id and chat_id != (update.effective_chat.id if update.effective_chat else 0):
+        try:
+            await context.bot.send_message(chat_id=chat_id, text=txt, parse_mode="HTML")
+        except Exception:
+            pass
 
 
 async def eg_tourney_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     q = update.callback_query
     parts = q.data.split(":")
     _eg_init()
-    if parts[1] == "join":
-        tid = int(parts[2])
+    action = parts[1] if len(parts) > 1 else ""
+    try:
+        tid = int(parts[2]) if len(parts) > 2 and parts[2] not in ("0", "") else 0
+    except ValueError:
+        tid = 0
+
+    if action == "join":
         conn = _eg_db()
-        row = conn.execute("SELECT slots,fee,players,status FROM eg_tournaments WHERE id=?", (tid,)).fetchone()
+        row = conn.execute("SELECT slots,fee,players,status,entry_paid FROM eg_tournaments WHERE id=?", (tid,)).fetchone()
         if not row or row[3] != "registering":
             await q.answer("Registration is closed.", show_alert=True)
             return
-        slots, fee, players, status = row
+        slots, fee, players, status, entry_paid = row
         ids = [int(x) for x in (players or "").split(",") if x.strip().isdigit()]
+        paid_ids = [int(x) for x in (entry_paid or "").split(",") if x.strip().isdigit()]
         if q.from_user.id in ids:
             await q.answer("You are already registered.", show_alert=True)
             return
-        if len(ids) >= slots:
+        if len(ids) >= int(slots):
             await q.answer("Tournament is full.", show_alert=True)
             return
         p = get_user(q.from_user.id) or {}
-        if int(p.get("rorupee") or 0) < fee:
+        if int(p.get("rorupee") or 0) < int(fee):
             await q.answer("Not enough RoRupees for the entry fee.", show_alert=True)
             return
-        increment_user(q.from_user.id, rorupee=-fee)
+        if int(fee) > 0:
+            increment_user(q.from_user.id, rorupee=-int(fee))
+            paid_ids.append(q.from_user.id)
         ids.append(q.from_user.id)
-        conn.execute("UPDATE eg_tournaments SET players=? WHERE id=?", (",".join(map(str, ids)), tid))
+        conn.execute("UPDATE eg_tournaments SET players=?,entry_paid=? WHERE id=?",
+                     (",".join(map(str, ids)), ",".join(map(str, paid_ids)), tid))
         conn.commit()
+        asyncio.create_task(_tour_fetch_avatar(context.bot, q.from_user.id))
         await q.answer(f"Joined! ({len(ids)}/{slots})", show_alert=True)
-    else:
+        try:
+            await q.edit_message_text(_tour_registration_text(tid),
+                                      reply_markup=_tour_registration_keyboard(tid),
+                                      parse_mode="HTML")
+        except Exception:
+            pass
+        return
+
+    if action == "leave":
+        conn = _eg_db()
+        row = conn.execute("SELECT fee,players,status,entry_paid FROM eg_tournaments WHERE id=?", (tid,)).fetchone()
+        if not row or row[2] != "registering":
+            await q.answer("Registration is closed.", show_alert=True)
+            return
+        fee, players, status, entry_paid = row
+        ids = [int(x) for x in (players or "").split(",") if x.strip().isdigit()]
+        paid_ids = [int(x) for x in (entry_paid or "").split(",") if x.strip().isdigit()]
+        if q.from_user.id not in ids:
+            await q.answer("You are not registered.", show_alert=True)
+            return
+        ids.remove(q.from_user.id)
+        if q.from_user.id in paid_ids and int(fee) > 0:
+            paid_ids.remove(q.from_user.id)
+            increment_user(q.from_user.id, rorupee=int(fee))
+        conn.execute("UPDATE eg_tournaments SET players=?,entry_paid=? WHERE id=?",
+                     (",".join(map(str, ids)), ",".join(map(str, paid_ids)), tid))
+        conn.commit()
+        await q.answer("Left the tournament." + (" Entry fee refunded." if int(fee) > 0 else ""),
+                       show_alert=True)
+        try:
+            await q.edit_message_text(_tour_registration_text(tid),
+                                      reply_markup=_tour_registration_keyboard(tid),
+                                      parse_mode="HTML")
+        except Exception:
+            pass
+        return
+
+    if action == "prizes":
+        row = _tour_row(tid)
+        if not row:
+            await q.answer("Tournament not found.", show_alert=True)
+            return
+        cfg = _eg_tourney_prize_cfg(row.get("prize_json"))
+        txt = (f"🏆 <b>{row.get('name')} — PRIZES & RULES</b>\n\n"
+               f"📜 Format: <b>{row.get('format')}</b>\n"
+               f"👥 Slots: <b>{row.get('slots')}</b> · Entry: <b>{int(row.get('fee') or 0):,} ₹</b>\n\n"
+               f"<b>WINNER TAKES ALL</b>\n{_eg_prize_summary(cfg, int(row.get('prize') or 0))}\n\n"
+               "<i>Only the 1st place Champion receives the pool. No 2nd/3rd place rewards.</i>")
         await q.answer()
-    try:
-        await q.edit_message_text(_eg_tourney_text(), reply_markup=_eg_tourney_keyboard(), parse_mode="HTML")
-    except Exception:
-        pass
+        try:
+            await q.edit_message_text(txt, parse_mode="HTML",
+                                      reply_markup=InlineKeyboardMarkup([[
+                                          InlineKeyboardButton("⬅ Back", callback_data=f"egtourney:view:{tid}")]]))
+        except Exception:
+            pass
+        return
+
+    if action == "bracket":
+        if not tid:
+            row = _eg_current_tourney()
+            tid = int(row[0]) if row else 0
+        if not tid:
+            await q.answer("No tournament.", show_alert=True)
+            return
+        await q.answer("Generating bracket...")
+        try:
+            path = _tour_generate_bracket(tid)
+            chat_id = q.message.chat_id if q.message else q.from_user.id
+            if path:
+                with open(path, "rb") as fh:
+                    await context.bot.send_photo(chat_id=chat_id, photo=fh,
+                                                 caption=f"🏆 <b>{(_tour_row(tid) or {}).get('name', 'Tournament')}</b>\n\n{_tour_bracket_text(tid)}"[:1024],
+                                                 parse_mode="HTML")
+            else:
+                await context.bot.send_message(chat_id=chat_id, text=_tour_bracket_text(tid), parse_mode="HTML")
+        except Exception as e:
+            logger.error(f"[TOUR BRACKET CB] {e}")
+        return
+
+    if action == "start":
+        if not _ap_is_admin(q.from_user.id):
+            await q.answer("Admin only.", show_alert=True)
+            return
+        row = _tour_row(tid)
+        if not row:
+            await q.answer("Tournament not found.", show_alert=True)
+            return
+        chat_id = int(row.get("chat_id") or (q.message.chat_id if q.message else q.from_user.id))
+        ok, msg = await _tour_start(tid, context.bot, chat_id=chat_id)
+        await q.answer(msg[:180], show_alert=not ok)
+        if ok:
+            try:
+                await q.edit_message_text(msg, parse_mode="HTML")
+            except Exception:
+                pass
+        return
+
+    if action == "bet":
+        try:
+            match_no, side = int(parts[3]), int(parts[4])
+        except (IndexError, ValueError):
+            await q.answer("Invalid bet.", show_alert=True)
+            return
+        m = next((x for x in _tour_matches(tid) if int(x["slot"]) == match_no), None)
+        if not m or str(m["status"]) != "active":
+            await q.answer("Betting is closed.", show_alert=True)
+            return
+        if int(time.time()) > int(m.get("bet_deadline") or 0):
+            await q.answer("Betting window closed.", show_alert=True)
+            return
+        battle = _nc_load(str(m.get("battle_id") or ""))
+        if not battle or battle.get("status") != "pending":
+            await q.answer("Duel has already started — betting closed.", show_alert=True)
+            return
+        p1, p2 = int(m["p1"] or 0), int(m["p2"] or 0)
+        if q.from_user.id in (p1, p2):
+            await q.answer("Fighters cannot bet on their own match.", show_alert=True)
+            return
+        pick = p1 if side == 1 else p2
+        p = get_user(q.from_user.id) or {}
+        if int(p.get("rorupee") or 0) < _TOUR_BET_AMOUNT:
+            await q.answer("Not enough RoRupees.", show_alert=True)
+            return
+        increment_user(q.from_user.id, rorupee=-_TOUR_BET_AMOUNT)
+        try:
+            bets = json.loads(m.get("bets_json") or "[]")
+        except Exception:
+            bets = []
+        if not isinstance(bets, list):
+            bets = []
+        bets.append({"user_id": q.from_user.id, "pick": pick, "side": side,
+                     "amount": _TOUR_BET_AMOUNT})
+        conn = _eg_db()
+        conn.execute("UPDATE eg_tournament_matches SET bets_json=? WHERE id=?",
+                     (json.dumps(bets), int(m["id"])))
+        conn.commit()
+        await q.answer(f"Bet placed: {_TOUR_BET_AMOUNT:,}₹ on {_tour_name(pick)}!", show_alert=True)
+        return
+
+    if action == "forfeit":
+        try:
+            match_no = int(parts[3])
+        except (IndexError, ValueError):
+            await q.answer("Invalid match.", show_alert=True)
+            return
+        m = next((x for x in _tour_matches(tid) if int(x["slot"]) == match_no and
+                  str(x["status"]) in ("active", "ready")), None)
+        if not m:
+            await q.answer("This match is already finished.", show_alert=True)
+            return
+        p1, p2 = int(m["p1"] or 0), int(m["p2"] or 0)
+        if q.from_user.id not in (p1, p2):
+            await q.answer("Only the scheduled fighters can forfeit. Admins: use /tourskip.", show_alert=True)
+            return
+        winner = p2 if q.from_user.id == p1 else p1
+        _tour_cancel_battle(str(m.get("battle_id") or ""))
+        await _tour_finish_match(tid, match_no, winner, context.bot,
+                                 reason=f"🏳️ {_tour_name(q.from_user.id)} forfeited.")
+        await q.answer("You forfeited the match.")
+        try:
+            await q.edit_message_text(
+                f"🏳️ <b>{_tour_name(q.from_user.id)} forfeited.</b>\n"
+                f"✅ <b>{_tour_name(winner)}</b> advances!", parse_mode="HTML")
+        except Exception:
+            pass
+        return
+
+    if action == "view":
+        row = _tour_row(tid) if tid else _tour_latest_open()
+        if not row:
+            await q.answer("No active tournament.", show_alert=True)
+            return
+        tid = int(row["id"])
+        if row.get("status") == "registering":
+            txt, kb = _tour_registration_text(tid), _tour_registration_keyboard(tid)
+        else:
+            txt, kb = _eg_tourney_text(), _eg_tourney_keyboard()
+        await q.answer()
+        try:
+            await q.edit_message_text(txt, reply_markup=kb, parse_mode="HTML")
+        except Exception:
+            pass
+        return
+
+    await q.answer()
 
 
 
@@ -42944,6 +44355,8 @@ def register_endgame_handlers(application: Application) -> None:
         ("endglobalraid", endglobalraid_cmd), ("stopglobalraid", endglobalraid_cmd),
         ("raidparty", raidparty_cmd), ("raidattack", raidattack_cmd), ("tournament", tournament_cmd),
         ("hosttourney", hosttourney_cmd), ("starttourney", starttourney_cmd),
+        ("tourbattle", tourbattle_cmd), ("tourskip", tourskip_cmd),
+        ("tourcancel", tourcancel_cmd), ("secretboost", secretboost_cmd),
         ("bracket", bracket_cmd), ("tourneyprize", tourneyprize_cmd),
         ("party", party_cmd), ("parties", party_cmd), ("bank", bank_cmd),
         ("market", trade_cmd), ("trademarket", trade_cmd),
