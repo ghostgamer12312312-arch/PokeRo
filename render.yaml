@@ -14,8 +14,10 @@ services:
       - key: OWNER_ID
         sync: false
       - key: SUPABASE_URL
-        sync: false
+        value: https://glbyyfztgqgkanygeryi.supabase.co
       - key: SUPABASE_SERVICE_KEY
         sync: false
       - key: SUPABASE_BUCKET
         value: pokero-backups
+      - key: SUPABASE_BACKUP_INTERVAL
+        value: "30"
