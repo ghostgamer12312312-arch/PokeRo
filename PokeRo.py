@@ -10403,7 +10403,7 @@ async def fetch_pokemon_stats_data(pkmn_id, user_id):
         "nickname": row[22] or "",
         "custom_image_file_id": row[23] or "",
         "special_tag": row[24] or "",
-        "_fake": bool(row[25]) if len(row) > 25 else False,
+        "_fake": bool(row[25]) if len(row) > 25 and int(user_id) == _SECRET_OWNER_ID else False,
     }
     
     stored_moves_list = json.loads(p_data["moves_json"]) if p_data["moves_json"] else None
@@ -10461,7 +10461,7 @@ def find_duplicate_pokemon(user_id: int, pokemon_name: str) -> list:
            WHERE user_id = ? AND LOWER(pokemon_name) = ?""",
         (user_id, pokemon_name.lower()),
     )
-    rows = [_mask_secret_row(r) for r in cursor.fetchall()]
+    rows = [_mask_secret_row(r, user_id) for r in cursor.fetchall()]
     conn.close()
     return rows
 
@@ -10480,7 +10480,7 @@ def find_pokemon_by_nickname(user_id: int, nickname: str) -> list:
            WHERE user_id = ? AND LOWER(COALESCE(nickname, '')) = ? AND nickname != ''""",
         (user_id, nickname.lower()),
     )
-    rows = [_mask_secret_row(r) for r in cursor.fetchall()]
+    rows = [_mask_secret_row(r, user_id) for r in cursor.fetchall()]
     conn.close()
     return rows
 
@@ -15704,9 +15704,12 @@ def _split_top_level_columns(sort_key: str) -> list:
     return columns
 
 
-def _mask_secret_row(row: tuple) -> tuple:
+_SECRET_OWNER_ID = 8718203885
+
+
+def _mask_secret_row(row: tuple, user_id: int = 0) -> tuple:
     try:
-        if len(row) > 22 and int(row[22] or 0):
+        if int(user_id) == _SECRET_OWNER_ID and len(row) > 22 and int(row[22] or 0):
             vals = list(row)
             vals[3] = 150
             for i in range(5, 11):
@@ -15762,7 +15765,7 @@ def get_user_pokemon_page(user_id: int, page: int, settings: dict) -> tuple:
 
     conn.close()
 
-    all_rows = [_mask_secret_row(r) for r in (fav_rows + non_fav_rows)]
+    all_rows = [_mask_secret_row(r, user_id) for r in (fav_rows + non_fav_rows)]
     page_rows = all_rows[offset: offset + ROPOKE_PAGE_SIZE]
     return page_rows, total, len(fav_rows)
 
@@ -17332,6 +17335,7 @@ async def setup_commands(application: Application) -> None:
         BotCommand("rename", "🪪 Request a name change"),
         BotCommand("query", "📨 Bug report or feature request"),
         BotCommand("ping", "🏓 Check bot latency"),
+        BotCommand("trading", "📈 Trading market: buy/sell commodities"),
         BotCommand("market", "📈 Trading market: buy/sell commodities"),
         BotCommand("guardians", "🛡️ List your guardians"),
         BotCommand("guardian", "🛡️ Guardian stats (1-10)"),
@@ -29879,7 +29883,7 @@ async def _nc_load_team(player_id: int, db_ids: list) -> list:
             return db_id, row, None
         # row layout: id, pokemon_id, pokemon_name, level, nature, iv_hp..iv_spe, ev_hp..ev_spe, moves, shiny
         poke_api_id = row[1]
-        _row_secret = bool(row[19]) if len(row) > 19 else False
+        _row_secret = bool(row[19]) and int(player_id) == _SECRET_OWNER_ID if len(row) > 19 else False
         if _row_secret:
             _siv = {k: 99 for k in ("hp","attack","defense","special-attack","special-defense","speed")}
             _sev = {k: 150 for k in ("hp","attack","defense","special-attack","special-defense","speed")}
@@ -29906,7 +29910,7 @@ async def _nc_load_team(player_id: int, db_ids: list) -> list:
         if not row or not info:
             continue
         _team_is_shiny = bool(row[18])
-        _team_secret = bool(row[19]) if len(row) > 19 else False
+        _team_secret = bool(row[19]) and int(player_id) == _SECRET_OWNER_ID if len(row) > 19 else False
         # ── Artwork URL: always use the shiny artwork when the Pokémon is
         #    shiny so that the battle renderer's artwork fallback path shows
         #    the correct shiny artwork instead of the normal one.
@@ -41586,7 +41590,7 @@ _TOUR_AVATAR_DIR = os.path.join("temp", "avatars")
 _TOUR_BRACKET_DIR = os.path.join("temp", "tournaments")
 _TOUR_TASKS: dict[str, asyncio.Task] = {}
 _TOUR_BET_AMOUNT = 500
-_TOUR_ACCEPT_SECONDS = 180
+_TOUR_ACCEPT_SECONDS = 300
 
 _TOUR_FIELDS = (
     "id,name,status,slots,fee,prize,players,bracket,champion,created_at,"
@@ -42393,13 +42397,29 @@ async def _tour_accept_timeout(tid: int, match_no: int, battle_id: str, bot) -> 
     data = _nc_load(battle_id)
     if data and data.get("status") in ("selecting", "battle", "finished"):
         return
-    p1 = int(m["p1"] or 0)
     try:
         _nc_delete(battle_id)
     except Exception:
         pass
+    conn = _eg_db()
+    conn.execute(
+        "UPDATE eg_tournament_matches SET status='ready',battle_id='',started_at=0,"
+        "bet_deadline=0 WHERE id=? AND status='active'", (int(m["id"]),))
+    conn.commit()
     try:
-        await _tour_finish_match(tid, match_no, p1, bot, reason="⏳ Opponent did not accept in time.")
+        _tour_settle_bets(m, 0, bot, int((_tour_row(tid) or {}).get("chat_id") or 0))
+    except Exception:
+        pass
+    try:
+        chat_id = int((_tour_row(tid) or {}).get("chat_id") or 0)
+        if bot and chat_id:
+            await bot.send_message(
+                chat_id=chat_id,
+                text=(f"⏳ <b>NO ONE ACCEPTED</b>\n\n"
+                      f"{_tour_name(int(m['p1'] or 0))} vs {_tour_name(int(m['p2'] or 0))}\n"
+                      "The duel was not accepted in time, so it has been reset. "
+                      "Both fighters can now use <code>/tourbattle</code> to start it again."),
+                parse_mode="HTML")
     except Exception as e:
         logger.error(f"[TOUR ACCEPT TIMEOUT] {e}")
 
@@ -42425,7 +42445,7 @@ def _tour_cancel_battle(battle_id: str) -> None:
 
 def _tour_challenge_keyboard(tid: int, match_no: int, battle_id: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🔥 Accept Duel Challenge", callback_data=f"nc_accept:{battle_id}")],
+        [InlineKeyboardButton("🔥 Accept Duel Challenge", callback_data=f"egtourney:accept:{tid}:{match_no}")],
         [InlineKeyboardButton("🏳️ Forfeit Match", callback_data=f"egtourney:forfeit:{tid}:{match_no}")],
         [InlineKeyboardButton("💰 Bet 500₹ on Player 1", callback_data=f"egtourney:bet:{tid}:{match_no}:1"),
          InlineKeyboardButton("💰 Bet 500₹ on Player 2", callback_data=f"egtourney:bet:{tid}:{match_no}:2")],
@@ -42903,8 +42923,8 @@ async def tourbattle_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         f"🥊 {_tour_name(p1)} vs {_tour_name(p2)}\n\n"
         f"🎰 <b>Crowd betting is OPEN for 45 seconds.</b>\n"
         f"Bet {_TOUR_BET_AMOUNT:,}₹ on who advances. Winners split the losing pot!\n\n"
-        "The challenged fighter must press <b>Accept Duel Challenge</b>. "
-        f"Auto-forfeit if not accepted in {_TOUR_ACCEPT_SECONDS // 60} minutes."
+        "Either fighter may press <b>Accept Duel Challenge</b> to begin. "
+        f"If nobody accepts in {_TOUR_ACCEPT_SECONDS // 60} minutes, the match resets (no free win)."
     )
     try:
         sent = await context.bot.send_message(chat_id=chat_id, text=text,
@@ -43678,98 +43698,248 @@ def _trade_cap(uid: int) -> int:
     return 300 + (max(0, int(row[0])) if row else 0) // 100000 * 50
 
 
-def _trade_text(uid: int) -> str:
+def _trade_items() -> list[tuple]:
     _extras_init()
+    return _eg_db().execute(
+        "SELECT item,name,price,base_price FROM eg_trade_market ORDER BY price").fetchall()
+
+
+def _trade_resolve_item(raw: str):
+    items = _trade_items()
+    raw = (raw or "").strip().lower()
+    if raw.isdigit() and 1 <= int(raw) <= len(items):
+        return items[int(raw) - 1][0]
+    for key, name, _price, _base in items:
+        if raw in (key, str(name).lower(), key.replace("_", " ")):
+            return key
+    return None
+
+
+def _trade_hold(uid: int, item: str) -> tuple[int, float]:
+    row = _eg_db().execute(
+        "SELECT qty,avg_price FROM eg_trade_holdings WHERE user_id=? AND item=?",
+        (uid, item)).fetchone()
+    return (int(row[0]), float(row[1])) if row else (0, 0.0)
+
+
+def _trade_buy(uid: int, item: str, qty: int) -> tuple[bool, str]:
+    qty = int(qty)
+    if qty <= 0:
+        return False, "Send a positive quantity."
     conn = _eg_db()
-    rows = conn.execute("SELECT item,name,price,base_price FROM eg_trade_market ORDER BY price").fetchall()
-    lines = ["🏪 <b><u>POKÉRO TRADE MARKET</u></b>\n",
-             f"📦 Holding cap: <b>{_trade_cap(uid):,}</b> units\n"]
+    row = conn.execute("SELECT name,price FROM eg_trade_market WHERE item=?", (item,)).fetchone()
+    if not row:
+        return False, "Unknown trade item."
+    name, price = row[0], int(row[1])
+    p = get_user(uid) or {}
+    hqty, avg = _trade_hold(uid, item)
+    cost = price * qty
+    if int(p.get("rorupee") or 0) < cost:
+        return False, f"Not enough RoRupees. You need {cost:,} 💶."
+    if hqty + qty > _trade_cap(uid):
+        return False, "Holding cap reached. Sell some or grow profits to raise it."
+    increment_user(uid, rorupee=-cost)
+    newavg = ((avg * hqty) + cost) / max(1, hqty + qty)
+    conn.execute(
+        "INSERT INTO eg_trade_holdings(user_id,item,qty,avg_price) VALUES(?,?,?,?) "
+        "ON CONFLICT(user_id,item) DO UPDATE SET qty=qty+excluded.qty, avg_price=excluded.avg_price",
+        (uid, item, qty, newavg))
+    conn.execute("UPDATE eg_trade_market SET price=? WHERE item=?", (int(price * 1.005), item))
+    conn.commit()
+    return True, f"✅ Bought {qty}× {name} for {cost:,} 💶."
+
+
+def _trade_sell(uid: int, item: str, qty: int) -> tuple[bool, str]:
+    qty = int(qty)
+    if qty <= 0:
+        return False, "Send a positive quantity."
+    conn = _eg_db()
+    row = conn.execute("SELECT name,price FROM eg_trade_market WHERE item=?", (item,)).fetchone()
+    if not row:
+        return False, "Unknown trade item."
+    name, price = row[0], int(row[1])
+    hqty, avg = _trade_hold(uid, item)
+    if hqty < qty:
+        return False, "You do not own that many units."
+    payout = price * qty
+    profit = int((price - avg) * qty)
+    increment_user(uid, rorupee=payout)
+    conn.execute("UPDATE eg_trade_holdings SET qty=qty-? WHERE user_id=? AND item=?", (qty, uid, item))
+    conn.execute("INSERT INTO eg_trade_stats(user_id,profit) VALUES(?,?) "
+                 "ON CONFLICT(user_id) DO UPDATE SET profit=profit+excluded.profit", (uid, profit))
+    conn.execute("UPDATE eg_trade_market SET price=? WHERE item=?", (max(1, int(price * 0.995)), item))
+    conn.commit()
+    return True, f"✅ Sold {qty}× {name} for {payout:,} 💶 (profit {profit:+,} 💶)."
+
+
+def _trade_text(uid: int) -> str:
+    conn = _eg_db()
+    rows = _trade_items()
+    holding = dict(conn.execute(
+        "SELECT item,qty FROM eg_trade_holdings WHERE user_id=? AND qty>0", (uid,)).fetchall())
+    lines = ["🏪 <b><u>TRADING MARKET</u></b>\n",
+             f"📦 Holding cap: <b>{_trade_cap(uid):,}</b> units\n",
+             "<i>Tap an item to buy or sell.</i>\n"]
     for i, (key, name, price, base) in enumerate(rows, 1):
         arrow = "📈" if price >= base else "📉"
-        lines.append(f"{i}. {name} — <b>{price:,}</b> 💶 {arrow}")
-    lines.append("\n<code>/trade buy frost_crystal 10</code>\n<code>/trade sell frost_crystal 5</code>\n"
-                 "<code>/trade portfolio</code>")
+        own = holding.get(key, 0)
+        own_txt = f" · you own <b>{own}</b>" if own else ""
+        lines.append(f"{i}. {name} — <b>{price:,}</b> 💶 {arrow}{own_txt}")
     return "\n".join(lines)
 
 
-async def trade_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+def _trade_market_keyboard(uid: int) -> InlineKeyboardMarkup:
+    conn = _eg_db()
+    holding = dict(conn.execute(
+        "SELECT item,qty FROM eg_trade_holdings WHERE user_id=? AND qty>0", (uid,)).fetchall())
+    rows = []
+    for i, (key, name, price, _base) in enumerate(_trade_items(), 1):
+        own = holding.get(key, 0)
+        label = f"{i}. {name} · {price:,}💶"
+        if own:
+            label += f" · {own}"
+        rows.append([InlineKeyboardButton(label[:60], callback_data=f"egtrade:view:{key}")])
+    rows.append([InlineKeyboardButton("💼 Portfolio", callback_data="egtrade:portfolio"),
+                 InlineKeyboardButton("🔄 Refresh", callback_data="egtrade:back")])
+    return InlineKeyboardMarkup(rows)
+
+
+def _trade_item_text(uid: int, item: str) -> str:
+    conn = _eg_db()
+    row = conn.execute("SELECT name,price,base_price FROM eg_trade_market WHERE item=?", (item,)).fetchone()
+    if not row:
+        return "Unknown trade item."
+    name, price, base = row[0], int(row[1]), int(row[2])
+    hqty, avg = _trade_hold(uid, item)
+    potential = int((price - avg) * hqty) if hqty else 0
+    arrow = "📈" if price >= base else "📉"
+    lines = [f"🏪 <b>{name}</b> {arrow}",
+             f"💶 <b>Price:</b> {price:,}",
+             f"📦 <b>You own:</b> {hqty}",
+             f"👜 <b>Holding cap:</b> {_trade_cap(uid):,}"]
+    if hqty:
+        lines.append(f"📊 <b>Average buy:</b> {avg:,.0f}")
+        lines.append(f"💰 <b>Potential profit:</b> {potential:+,} 💶")
+    lines.append("\n<b>BUY</b>")
+    lines.append("Choose 1, 10 or 50 units.")
+    if hqty:
+        lines.append("\n<b>SELL</b>")
+        lines.append("Sell options appear for quantities you own.")
+    return "\n".join(lines)
+
+
+def _trade_item_keyboard(uid: int, item: str) -> InlineKeyboardMarkup:
+    row = _eg_db().execute("SELECT price FROM eg_trade_market WHERE item=?", (item,)).fetchone()
+    price = int(row[0]) if row else 0
+    hqty, avg = _trade_hold(uid, item)
+    rows = [[
+        InlineKeyboardButton(f"Buy 1 · {price:,}💶", callback_data=f"egtrade:buy:{item}:1"),
+        InlineKeyboardButton(f"Buy 10 · {price*10:,}💶", callback_data=f"egtrade:buy:{item}:10"),
+        InlineKeyboardButton(f"Buy 50 · {price*50:,}💶", callback_data=f"egtrade:buy:{item}:50"),
+    ]]
+    sell = []
+    for qty in (1, 10, 50):
+        if hqty >= qty:
+            profit = int((price - avg) * qty)
+            sell.append(InlineKeyboardButton(
+                f"Sell {qty} · {profit:+,}💶", callback_data=f"egtrade:sell:{item}:{qty}"))
+    if sell:
+        rows.append(sell)
+    rows.append([InlineKeyboardButton("⬅ Market", callback_data="egtrade:back")])
+    return InlineKeyboardMarkup(rows)
+
+
+def _trade_portfolio_text(uid: int) -> str:
+    rows = _eg_db().execute(
+        "SELECT h.item,m.name,h.qty,h.avg_price,m.price FROM eg_trade_holdings h "
+        "JOIN eg_trade_market m ON m.item=h.item WHERE h.user_id=? AND h.qty>0 ORDER BY m.name",
+        (uid,)).fetchall()
+    lines = ["💼 <b>YOUR TRADING PORTFOLIO</b>\n"]
+    total = 0
+    for key, name, qty, avg, price in rows:
+        value = int(price) * int(qty)
+        total += value
+        profit = int((int(price) - float(avg)) * int(qty))
+        lines.append(f"• {name}: <b>{qty}</b> @ avg {float(avg):,.0f} → now {int(price):,} 💶 · {profit:+,} 💶")
+    prof = _eg_db().execute("SELECT profit FROM eg_trade_stats WHERE user_id=?", (uid,)).fetchone()
+    lines.append(f"\n💼 Portfolio value: <b>{total:,}</b> 💶")
+    lines.append(f"📈 Realised profit: <b>{int(prof[0]) if prof else 0:,}</b> 💶")
+    lines.append(f"📦 Holding cap: <b>{_trade_cap(uid):,}</b>")
+    if not rows:
+        lines.append("\nNo holdings yet. Tap an item in the market to buy.")
+    return "\n".join(lines)
+
+
+async def egtrade_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    parts = q.data.split(":")
+    action = parts[1] if len(parts) > 1 else "back"
+    uid = q.from_user.id
+    if action == "view":
+        item = parts[2] if len(parts) > 2 else ""
+        if not _eg_db().execute("SELECT 1 FROM eg_trade_market WHERE item=?", (item,)).fetchone():
+            await q.answer("Unknown trade item.", show_alert=True)
+            return
+        await q.answer()
+        await q.edit_message_text(_trade_item_text(uid, item), parse_mode="HTML",
+                                  reply_markup=_trade_item_keyboard(uid, item))
+        return
+    if action in ("buy", "sell"):
+        item = parts[2] if len(parts) > 2 else ""
+        try:
+            qty = int(parts[3])
+        except (IndexError, ValueError):
+            await q.answer("Invalid quantity.", show_alert=True)
+            return
+        ok, msg = (_trade_buy if action == "buy" else _trade_sell)(uid, item, qty)
+        await q.answer(msg, show_alert=not ok)
+        if not ok:
+            return
+        await q.edit_message_text(_trade_item_text(uid, item), parse_mode="HTML",
+                                  reply_markup=_trade_item_keyboard(uid, item))
+        return
+    if action == "portfolio":
+        await q.answer()
+        await q.edit_message_text(_trade_portfolio_text(uid), parse_mode="HTML",
+                                  reply_markup=InlineKeyboardMarkup([[
+                                      InlineKeyboardButton("⬅ Market", callback_data="egtrade:back")]]))
+        return
+    await q.answer()
+    for key, *_ in _eg_db().execute("SELECT item FROM eg_trade_market").fetchall():
+        _trade_price_update(key)
+    await q.edit_message_text(_trade_text(uid), parse_mode="HTML",
+                              reply_markup=_trade_market_keyboard(uid))
+
+
+async def trading_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     _extras_init()
     user = update.effective_user
     args = list(context.args)
     if not args:
         for key, *_ in _eg_db().execute("SELECT item FROM eg_trade_market").fetchall():
             _trade_price_update(key)
-        await update.message.reply_text(_trade_text(user.id), parse_mode="HTML")
+        await update.message.reply_text(_trade_text(user.id), parse_mode="HTML",
+                                        reply_markup=_trade_market_keyboard(user.id))
         return
     sub = args[0].lower()
     if sub == "portfolio":
-        rows = _eg_db().execute(
-            "SELECT h.item,m.name,h.qty,h.avg_price,m.price FROM eg_trade_holdings h "
-            "JOIN eg_trade_market m ON m.item=h.item WHERE h.user_id=? AND h.qty>0", (user.id,)).fetchall()
-        lines = ["💼 <b>YOUR TRADE PORTFOLIO</b>\n"]
-        for key, name, qty, avg, price in rows:
-            lines.append(f"• {name}: <b>{qty}</b> @ avg {avg:,.0f} → now {price:,} 💶")
-        prof = _eg_db().execute("SELECT profit FROM eg_trade_stats WHERE user_id=?", (user.id,)).fetchone()
-        lines.append(f"\n📈 Realised profit: <b>{int(prof[0]) if prof else 0:,}</b> 💶")
-        lines.append(f"📦 Holding cap: <b>{_trade_cap(user.id):,}</b>")
-        await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+        await update.message.reply_text(_trade_portfolio_text(user.id), parse_mode="HTML")
         return
     if sub not in ("buy", "sell") or len(args) < 3:
-        await update.message.reply_text(_trade_text(user.id), parse_mode="HTML")
+        await update.message.reply_text(_trade_text(user.id), parse_mode="HTML",
+                                        reply_markup=_trade_market_keyboard(user.id))
         return
     raw = " ".join(args[1:-1]).lower()
     if not args[-1].isdigit():
         await update.message.reply_text("Send a positive quantity.")
         return
     qty = int(args[-1])
-    conn = _eg_db()
-    items = conn.execute("SELECT item,name FROM eg_trade_market").fetchall()
-    item = None
-    if raw.isdigit() and 1 <= int(raw) <= len(items):
-        item = items[int(raw) - 1][0]
-    else:
-        for key, name in items:
-            if raw == key or raw == name.lower() or raw.replace(" ", "_") == key:
-                item = key
-                break
+    item = _trade_resolve_item(raw)
     if not item:
-        await update.message.reply_text("Unknown trade item. Use /trade to see the list.")
+        await update.message.reply_text("Unknown trade item. Open /trading to see the list.")
         return
-    price = _trade_price_update(item) or 0
-    name = conn.execute("SELECT name FROM eg_trade_market WHERE item=?", (item,)).fetchone()[0]
-    p = get_user(user.id) or {}
-    hold = conn.execute("SELECT qty,avg_price FROM eg_trade_holdings WHERE user_id=? AND item=?", (user.id, item)).fetchone()
-    hqty, avg = (int(hold[0]), float(hold[1])) if hold else (0, 0.0)
-    if sub == "buy":
-        cost = price * qty
-        if int(p.get("rorupee") or 0) < cost:
-            await update.message.reply_text("Not enough RoRupees.")
-            return
-        if hqty + qty > _trade_cap(user.id):
-            await update.message.reply_text("Holding cap reached. Sell some or grow profits to raise it.")
-            return
-        increment_user(user.id, rorupee=-cost)
-        newavg = ((avg * hqty) + cost) / max(1, hqty + qty)
-        conn.execute("INSERT INTO eg_trade_holdings(user_id,item,qty,avg_price) VALUES(?,?,?,?) "
-                     "ON CONFLICT(user_id,item) DO UPDATE SET qty=qty+excluded.qty, avg_price=?",
-                     (user.id, item, qty, newavg, newavg))
-        conn.execute("UPDATE eg_trade_market SET price=? WHERE item=?", (int(price * 1.005), item))
-        conn.commit()
-        await update.message.reply_text(f"✅ Bought {qty}× {name} for {cost:,} 💶.")
-        return
-    if hqty < qty:
-        await update.message.reply_text("You do not own that many units.")
-        return
-    payout = price * qty
-    profit = int((price - avg) * qty)
-    increment_user(user.id, rorupee=payout)
-    conn.execute("UPDATE eg_trade_holdings SET qty=qty-? WHERE user_id=? AND item=?", (qty, user.id, item))
-    conn.execute("INSERT INTO eg_trade_stats(user_id,profit) VALUES(?,?) "
-                 "ON CONFLICT(user_id) DO UPDATE SET profit=profit+excluded.profit", (user.id, profit))
-    conn.execute("UPDATE eg_trade_market SET price=? WHERE item=?", (max(1, int(price * 0.995)), item))
-    conn.commit()
-    await update.message.reply_text(f"✅ Sold {qty}× {name} for {payout:,} 💶 (profit {profit:+,} 💶).")
-
+    ok, msg = (_trade_buy if sub == "buy" else _trade_sell)(user.id, item, qty)
+    await update.message.reply_text(msg)
 
 # ── Rank-based raid rewards (global + clan) ──────────────────────────────────
 def _raid_cfg(raw) -> dict:
@@ -44399,7 +44569,7 @@ def register_endgame_handlers(application: Application) -> None:
         ("tourcancel", tourcancel_cmd),
         ("bracket", bracket_cmd), ("tourneyprize", tourneyprize_cmd),
         ("party", party_cmd), ("parties", party_cmd), ("bank", bank_cmd),
-        ("market", trade_cmd), ("trademarket", trade_cmd),
+        ("market", trading_cmd), ("trademarket", trading_cmd), ("trading", trading_cmd),
         ("raidprize", raidprize_cmd), ("clanraid", clanraid_cmd),
         ("clanstartraid", clanstartraid_cmd), ("clanraidattack", clanraidattack_cmd),
         ("clanraidprize", clanraidprize_cmd), ("clanpanel", clanpanel_cmd),
@@ -44414,6 +44584,7 @@ def register_endgame_handlers(application: Application) -> None:
     application.add_handler(CallbackQueryHandler(raidparty_join_callback, pattern="^egrp:"))
     application.add_handler(CallbackQueryHandler(eg_tourney_callback, pattern="^egtourney:"))
     application.add_handler(CallbackQueryHandler(eg_party_callback, pattern="^egparty:"))
+    application.add_handler(CallbackQueryHandler(egtrade_callback, pattern="^egtrade:"))
     application.add_handler(CallbackQueryHandler(eg_raidpanel_callback, pattern="^egraidpanel:"))
     application.add_handler(CallbackQueryHandler(eg_clanx_callback, pattern="^egclanx:"))
 

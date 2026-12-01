@@ -1,0 +1,32 @@
+# Dependencies & Virtual Environments
+node_modules/
+venv/
+.venv/
+env/
+__pycache__/
+*.pyc
+*.pyo
+
+# Databases, Logs & Sessions
+*.db
+*.sqlite
+*.sqlite3
+*.log
+*.session
+*.session-journal
+
+# Git & Build Folders
+.git/
+dist/
+build/
+.cache/
+tmp/
+temp/
+
+# Media & Backups
+*.zip
+*.tar.gz
+*.mp4
+*.mp3
+*.jpg
+*.png

@@ -1,0 +1,1 @@
+worker: python PokeRo.py
