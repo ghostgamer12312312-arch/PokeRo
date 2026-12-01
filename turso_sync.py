@@ -21,7 +21,7 @@ import httpx
 SUPABASE_URL = (os.environ.get("SUPABASE_URL") or "").strip().rstrip("/")
 SUPABASE_SERVICE_KEY = (os.environ.get("SUPABASE_SERVICE_KEY") or "").strip()
 SUPABASE_BUCKET = (os.environ.get("SUPABASE_BUCKET") or "pokero-backups").strip()
-BACKUP_INTERVAL = int(os.environ.get("TURSO_BACKUP_INTERVAL") or "300")
+BACKUP_INTERVAL = int(os.environ.get("SUPABASE_BACKUP_INTERVAL") or "300")
 
 SYNCED_DBS = ("ZNX.db", "t1727372828728stereolodu8.db")
 
@@ -141,9 +141,9 @@ def _local_has_data(path: str) -> bool:
             row = con.execute(
                 "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='users'"
             ).fetchone()
-            if not row or row[0] == 0:
+            if not row or row == 0:
                 return False
-            n = con.execute("SELECT count(*) FROM users").fetchone()[0]
+            n = con.execute("SELECT count(*) FROM users").fetchone()
             return (n or 0) > 0
         finally:
             con.close()
