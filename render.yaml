@@ -1,9 +1,10 @@
 services:
-  - type: worker
+  - type: web
     name: pokero-bot
     runtime: python
+    plan: free
     buildCommand: pip install -r requirements.txt
-    startCommand: python PokeRo.py
+    startCommand: python render_start.py
     autoDeploy: true
     envVars:
       - key: PYTHON_VERSION
@@ -12,7 +13,9 @@ services:
         sync: false
       - key: OWNER_ID
         sync: false
-      - key: TURSO_DATABASE_URL
+      - key: SUPABASE_URL
         sync: false
-      - key: TURSO_AUTH_TOKEN
+      - key: SUPABASE_SERVICE_KEY
         sync: false
+      - key: SUPABASE_BUCKET
+        value: pokero-backups
