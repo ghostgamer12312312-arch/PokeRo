@@ -1,4 +1,3 @@
-#!/usr/bin/env bash
-set -euo pipefail
-cd "$(dirname "$0")"
+#!/bin/bash
+python keep_alive.py &
 exec python PokeRo.py
