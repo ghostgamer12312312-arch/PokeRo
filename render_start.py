@@ -1,4 +1,4 @@
-"""Render entrypoint: keep a health port open, then run the Telegram bot."""
+"""Render entrypoint: keep a health port open, then run PokeRo.py."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
-        body = b"Rise of Legends is running.\n"
+        body = b"PokeRo is running.\n"
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -30,5 +30,6 @@ def serve_health() -> None:
 
 if __name__ == "__main__":
     threading.Thread(target=serve_health, daemon=True).start()
-    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "ultimate"))
-    runpy.run_path(os.path.join(os.path.dirname(__file__), "ultimate", "main.py"), run_name="__main__")
+    root_dir = os.path.dirname(os.path.abspath(__file__))
+    sys.path.insert(0, root_dir)
+    runpy.run_path(os.path.join(root_dir, "PokeRo.py"), run_name="__main__")
