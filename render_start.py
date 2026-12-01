@@ -1,7 +1,8 @@
-"""Render entrypoint: keep a health port open, then run PokeRo.py."""
+"""Render entrypoint: keep a health port open, sync Supabase DBs, then run PokeRo.py."""
 
 from __future__ import annotations
 
+import atexit
 import os
 import runpy
 import sys
@@ -32,4 +33,10 @@ if __name__ == "__main__":
     threading.Thread(target=serve_health, daemon=True).start()
     root_dir = os.path.dirname(os.path.abspath(__file__))
     sys.path.insert(0, root_dir)
+
+    import turso_sync
+    turso_sync.sync_on_startup()
+    turso_sync.start_background_sync()
+    atexit.register(turso_sync.push_all_safe)
+
     runpy.run_path(os.path.join(root_dir, "PokeRo.py"), run_name="__main__")
