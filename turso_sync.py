@@ -21,7 +21,7 @@ import httpx
 SUPABASE_URL = (os.environ.get("SUPABASE_URL") or "").strip().rstrip("/")
 SUPABASE_SERVICE_KEY = (os.environ.get("SUPABASE_SERVICE_KEY") or "").strip()
 SUPABASE_BUCKET = (os.environ.get("SUPABASE_BUCKET") or "pokero-backups").strip()
-BACKUP_INTERVAL = int(os.environ.get("SUPABASE_BACKUP_INTERVAL") or "300")
+BACKUP_INTERVAL = int(os.environ.get("SUPABASE_BACKUP_INTERVAL") or "60")
 SNAPSHOT_INTERVAL = int(os.environ.get("SUPABASE_SNAPSHOT_INTERVAL") or "3600")
 SNAPSHOT_KEEP = int(os.environ.get("SUPABASE_SNAPSHOT_KEEP") or "48")
 
@@ -180,7 +180,7 @@ def _local_has_data(path: str) -> bool:
             if not row or row == 0:
                 return False
             n = con.execute("SELECT count(*) FROM users").fetchone()
-            return (n or 0) > 0
+            return int((n[0] if n else 0) or 0) > 0
         finally:
             con.close()
     except sqlite3.Error:
