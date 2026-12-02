@@ -22,11 +22,14 @@ SUPABASE_URL = (os.environ.get("SUPABASE_URL") or "").strip().rstrip("/")
 SUPABASE_SERVICE_KEY = (os.environ.get("SUPABASE_SERVICE_KEY") or "").strip()
 SUPABASE_BUCKET = (os.environ.get("SUPABASE_BUCKET") or "pokero-backups").strip()
 BACKUP_INTERVAL = int(os.environ.get("SUPABASE_BACKUP_INTERVAL") or "300")
+SNAPSHOT_INTERVAL = int(os.environ.get("SUPABASE_SNAPSHOT_INTERVAL") or "3600")
+SNAPSHOT_KEEP = int(os.environ.get("SUPABASE_SNAPSHOT_KEEP") or "48")
 
 SYNCED_DBS = ("ZNX.db", "t1727372828728stereolodu8.db")
 
 _push_lock = threading.Lock()
 _background_started = False
+_last_snapshot = 0.0
 
 
 def turso_enabled() -> bool:
@@ -94,7 +97,42 @@ def _restore_db(path: str, gz_bytes: bytes) -> None:
                 pass
 
 
-def push_db(path: str, *, timeout: float = 60.0) -> str | None:
+def _upload_object(object_path: str, blob: bytes, *, timeout: float = 60.0) -> None:
+    url = f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_BUCKET}/{object_path}"
+    headers = {
+        **_headers(),
+        "Content-Type": "application/gzip",
+        "x-upsert": "true",
+    }
+    resp = httpx.post(url, headers=headers, content=blob, timeout=timeout)
+    if resp.status_code >= 300:
+        raise RuntimeError(f"Supabase upload HTTP {resp.status_code}: {resp.text[:300]}")
+
+
+def _prune_snapshots(db_name: str, keep: int) -> None:
+    """Keep the newest timestamped snapshots, delete the rest."""
+    if keep <= 0:
+        return
+    stem = db_name.rsplit(".", 1)[0]
+    prefix = f"{stem}_"
+    url = f"{SUPABASE_URL}/storage/v1/object/list/{SUPABASE_BUCKET}"
+    payload = {"prefix": prefix, "limit": 1000,
+               "sortBy": {"column": "updated_at", "order": "desc"}}
+    resp = httpx.post(url, headers={**_headers(), "Content-Type": "application/json"},
+                      json=payload, timeout=30)
+    if resp.status_code >= 300:
+        return
+    old = [x.get("name") for x in resp.json()
+           if str(x.get("name", "")).startswith(prefix)][keep:]
+    for name in old:
+        try:
+            httpx.delete(f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_BUCKET}/{name}",
+                         headers=_headers(), timeout=30)
+        except Exception:
+            pass
+
+
+def push_db(path: str, *, timeout: float = 60.0, snapshot: bool = False) -> str | None:
     if not turso_enabled() or not os.path.exists(path):
         return None
     if not _push_lock.acquire(blocking=False):
@@ -102,16 +140,14 @@ def push_db(path: str, *, timeout: float = 60.0) -> str | None:
     try:
         blob = _dump_db(path)
         db_name = os.path.basename(path)
-        object_path = f"{db_name}.gz"
-        url = f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_BUCKET}/{object_path}"
-        headers = {
-            **_headers(),
-            "Content-Type": "application/gzip",
-            "x-upsert": "true",
-        }
-        resp = httpx.post(url, headers=headers, content=blob, timeout=timeout)
-        if resp.status_code >= 300:
-            raise RuntimeError(f"Supabase upload HTTP {resp.status_code}: {resp.text[:300]}")
+        _upload_object(f"{db_name}.gz", blob, timeout=timeout)
+        if snapshot:
+            stem = db_name.rsplit(".", 1)[0]
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+            snap_name = f"{stem}_{stamp}.db.gz"
+            _upload_object(snap_name, blob, timeout=timeout)
+            _prune_snapshots(db_name, SNAPSHOT_KEEP)
+            print(f"[SUPABASE] Snapshot saved: {snap_name}")
         return datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
     finally:
         _push_lock.release()
@@ -173,12 +209,12 @@ def sync_on_startup() -> None:
             print(f"[SUPABASE] Startup sync failed for {db_name}: {e}")
 
 
-def push_all() -> None:
+def push_all(*, snapshot: bool = False) -> None:
     if not turso_enabled():
         return
     for db_name in SYNCED_DBS:
         try:
-            bid = push_db(db_name)
+            bid = push_db(db_name, snapshot=snapshot)
             if bid:
                 print(f"[SUPABASE] Backup saved: {db_name} ({bid})")
         except Exception as e:
@@ -187,7 +223,7 @@ def push_all() -> None:
 
 def push_all_safe() -> None:
     try:
-        push_all()
+        push_all(snapshot=True)
     except Exception:
         pass
 
@@ -199,10 +235,14 @@ def start_background_sync() -> None:
     _background_started = True
 
     def _loop() -> None:
+        global _last_snapshot
         while True:
             time.sleep(max(30, BACKUP_INTERVAL))
             try:
-                push_all()
+                due = (time.time() - _last_snapshot) >= SNAPSHOT_INTERVAL
+                push_all(snapshot=due)
+                if due:
+                    _last_snapshot = time.time()
             except Exception:
                 pass
 
