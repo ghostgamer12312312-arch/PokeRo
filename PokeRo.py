@@ -45304,7 +45304,7 @@ async def _guess_spawn(bot, gid: int, chat_id: int, round_no: int, rounds: int) 
     display = name.replace("-", " ").title()
     now = int(time.time())
     _guess_set(gid, current_round=round_no, species_id=species_id, species_name=display,
-               hint_at=now + 5, answer_deadline=now + 25, next_spawn_at=now + 30,
+               hint_at=now + 9, answer_deadline=now + 28, next_spawn_at=now + 30,
                hinted=0, answered=0)
     photo = await _guess_silhouette(species_id)
     caption = (f"❓ <b>WHO'S THAT POKÉMON?</b>\n"
@@ -45336,12 +45336,15 @@ async def _guess_engine(bot) -> None:
                 if int(game["answered"]) == 0:
                     if not int(game["hinted"]) and now >= int(game["hint_at"]):
                         name = game["species_name"]
-                        hint = "".join(ch if i % 2 == 0 else "_" for i, ch in enumerate(name))
+                        first = next((ch for ch in name if ch.isalpha()), "?")
+                        letters = sum(1 for ch in name if ch.isalnum())
                         _guess_set(gid, hinted=1)
                         try:
-                            await bot.send_message(chat_id=chat_id,
-                                                   text=f"💡 <b>Hint:</b> <code>{hint}</code>",
-                                                   parse_mode="HTML")
+                            await bot.send_message(
+                                chat_id=chat_id,
+                                text=(f"💡 <b>Hint:</b> starts with <b>{first}</b> "
+                                      f"• <b>{letters}</b> letters"),
+                                parse_mode="HTML")
                         except Exception:
                             pass
                     if now >= int(game["answer_deadline"]):
