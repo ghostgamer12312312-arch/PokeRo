@@ -18071,6 +18071,7 @@ async def setup_commands(application: Application) -> None:
         BotCommand("teampower", "💪 Team power breakdown & how to raise it"),
         BotCommand("mines", "💣 Mines gambling — RR or Crystals"),
         BotCommand("stones", "🪨 Stone guide: Mega + rare forms"),
+        BotCommand("guess", "❓ Start a guessing game"),
         BotCommand("guessboard", "🏆 Global Guessboard top 10"),
         BotCommand("vip", "🌟 VIP Pass shop & status"),
         BotCommand("givetm", "📀 Gift a TM to another trainer"),
@@ -18081,7 +18082,6 @@ async def setup_commands(application: Application) -> None:
         BotCommand("eggs", "🥚 View your eggs"),
         BotCommand("hatch", "🐣 Incubate / hatch an egg"),
         BotCommand("tmlist", "📀 Browse all TMs"),
-        BotCommand("tutorlist", "📘 Browse tutor moves"),
     ]
     for _attempt in range(3):
         try:
