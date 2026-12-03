@@ -324,6 +324,19 @@ def get_user(user_id: int, refresh: bool = False) -> dict | None:
     return USER_CACHE[user_id]
 
 
+VIP_BONUS_RATE = 0.08
+
+
+def _vip_active(user_id: int) -> bool:
+    """True while this trainer's VIP Pass is active. Reads the cached
+    profile, so it is safe to call from increment_user() without hitting DB."""
+    try:
+        p = get_user(user_id) or {}
+        return int(p.get("vip_expires") or 0) > int(time.time())
+    except Exception:
+        return False
+
+
 def update_user(user_id: int, **changes) -> None:
     """Apply `changes` (column=value keyword args) to a trainer's profile.
 
@@ -378,6 +391,13 @@ def increment_user(user_id: int, **deltas) -> dict | None:
     if profile is None:
         logger.warning(f"[USER CACHE] increment_user() called for unregistered user_id={user_id}; ignored.")
         return None
+    # VIP Pass: active VIPs receive +8% on every positive RoRupee / Glacier
+    # Crystal reward. Negative deltas (purchases) are never boosted.
+    if _vip_active(user_id):
+        for _vip_col in ("rorupee", "glacier_crystals"):
+            _vip_val = int(deltas.get(_vip_col, 0) or 0)
+            if _vip_val > 0:
+                deltas[_vip_col] = _vip_val + max(1, int(_vip_val * VIP_BONUS_RATE))
     _crystal_gain = int(deltas.get("glacier_crystals", 0) or 0)
     if _crystal_gain > 0:
         # Spending never lowers the event ranking score. Every positive crystal
@@ -8219,25 +8239,7 @@ def get_pokemon_shiny(pkmn_db_id: int) -> bool:
 # ════════════════════════════════════ SPECIAL TAG DISPLAY ══════════════════════════════
 # Special Tags (set via /custom_poke_shadow) belong to a single Pokémon *instance*, not the
 # species — so they must only be appended when that specific row/dict actually carries one.
-# Each rare form has a matching coloured aura; Telegram has no arbitrary text colour, so
-# the aura is represented with colour-matched emoji around the tag everywhere it appears.
-RARE_TAG_AURAS = {
-    "PINK":     "🌸💗",
-    "CRYSTAL":  "💎🤍",
-    "LUNAR":    "🌙💜",
-    "GALACTIC": "🌌💫",
-    "RO":       "🌑🖤",
-    "TIDAL":    "🌊🩵",
-    "ALMIAN":   "🔷💠",
-    "VAMPIRIC": "🩸❤️",
-    "EGG":      "🥚💛",
-    "MONSOON":  "🌪️💚",
-    "MIST":     "🌫️🤍",
-    "THUNDER":  "⚡💛",
-    "RAIN":     "🌧️💙",
-    "ANCIENT":  "⚡🔥",
-    "WINTER":   "❄️🩵",
-}
+# Tags are shown as a plain bold label, e.g. [WINTER], without decorative emoji clutter.
 
 def append_special_tag(name: str, special_tag: str, html: bool = True) -> str:
     """Appends a Pokémon's special_tag (if any) to its display name.
@@ -8248,13 +8250,8 @@ def append_special_tag(name: str, special_tag: str, html: bool = True) -> str:
     if not special_tag:
         return name
     tag = str(special_tag).strip().upper()
-    aura = RARE_TAG_AURAS.get(tag, "")
     if html:
-        if aura:
-            return f"{name} {aura} <b>[{tag}]</b> {aura}"
         return f"{name} <b>[{tag}]</b>"
-    if aura:
-        return f"{name} {aura} [{tag}] {aura}"
     return f"{name} [{tag}]"
 
 def get_pokemon_special_tag(pkmn_db_id: int) -> str:
@@ -13263,13 +13260,20 @@ async def inventory_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         stone_rows = cursor_s.fetchall()
         conn_s.close()
         if stone_rows:
-            individual_lines = []
+            stone_to_cmd = {}
+            for _cmd, _stone in RARE_FORM_STONE_COMMANDS.items():
+                stone_to_cmd.setdefault(_stone, _cmd)
+            lines_out = []
             for stone_name, qty in stone_rows:
-                for _ in range(qty):
-                    individual_lines.append(stone_name)
-            content = "<b><u>Mega Stones</u></b>\n\n" + "\n".join(individual_lines)
+                if stone_name in RARE_FORM_STONES:
+                    use = f" · use <code>/{stone_to_cmd.get(stone_name, 'stones')}</code>"
+                else:
+                    use = " · battle Mega Evolve"
+                lines_out.append(f"• <b>{stone_name}</b> ×{qty}{use}")
+            content = ("<b><u>Stones</u></b>\n\n" + "\n".join(lines_out) +
+                       "\n\n<i>Full guide: /stones</i>")
         else:
-            content = "<b><u>Mega Stones</u></b>\n\nNone"
+            content = "<b><u>Stones</u></b>\n\nNone\n\n<i>Full guide: /stones</i>"
         parse_mode = "HTML"
 
     elif category == "tms":
@@ -16653,6 +16657,11 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• /blackmarket — Midnight Black Market\n"
         "• /bounty — Outlaw bounty board\n"
         "• /teampower — team power breakdown & how to raise it\n"
+        "• /stones — how to use Mega Stones and rare-form stones\n"
+        "• /guessboard — global Guessboard top 10\n"
+        "• /vip — VIP Pass shop & status\n"
+        "• /givetm — gift a TM to another trainer\n"
+        "• /mines <bet> <bombs> [rr|gc] — Mines gambling (50–10,000; 3–12 bombs)\n"
         "• /clan — Clans & guilds\n"
         "• /tournament — Grand Championship\n\n"
         "✨ <b>EXTRA</b>\n"
@@ -17258,6 +17267,50 @@ def _make_rare_form_cmd(stone_name: str):
         text, kb = _rare_form_list_page(user.id, stone_name, 0)
         await update.message.reply_text(text, reply_markup=kb, parse_mode="HTML")
     return _cmd
+
+
+async def stones_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Explain every stone, show owned quantities, and the exact use command."""
+    user = update.effective_user
+    if not user or not is_registered(user.id):
+        await update.message.reply_text("You haven't registered yet! Type /start to begin.")
+        return
+    conn = sqlite3.connect("ZNX.db")
+    try:
+        rows = conn.execute(
+            "SELECT stone_name, SUM(quantity) FROM user_stones "
+            "WHERE user_id=? AND quantity>0 GROUP BY LOWER(TRIM(stone_name)) "
+            "ORDER BY stone_name", (user.id,)).fetchall()
+    finally:
+        conn.close()
+    owned = {}
+    for name, qty in rows:
+        owned[str(name).strip().lower()] = (str(name), int(qty or 0))
+    stone_to_cmd = {}
+    for cmd, stone in RARE_FORM_STONE_COMMANDS.items():
+        stone_to_cmd.setdefault(stone, cmd)
+
+    rare_lines = []
+    for stone, (_tag, emoji, label) in RARE_FORM_STONES.items():
+        _actual, qty = _rare_stone_qty(user.id, stone)
+        cmd = stone_to_cmd.get(stone, "")
+        rare_lines.append(
+            f"{emoji} <b>{stone}</b> — owned <b>{qty}</b> · use <code>/{cmd}</code>")
+    mega_owned = sum(qty for key, (_name, qty) in owned.items()
+                     if key not in {k.lower() for k in RARE_FORM_STONES})
+    text = (
+        "🪨 <b><u>STONE GUIDE</u></b>\n\n"
+        "⚡ <b>Mega Stones</b>\n"
+        "Buy a <b>Keystone</b> with <code>/buy keystone</code>, own a compatible "
+        "Mega Stone, then in battle press the <b>⚡ Mega Evolve</b> button. "
+        "Mega Stones are permanent unlocks, not consumed.\n"
+        f"Your Mega Stones: <b>{mega_owned}</b> · see them in /myinventory → Mega Stones\n\n"
+        "🌈 <b>Rare-form Stones</b> (permanent colour forms)\n"
+        + "\n".join(rare_lines) +
+        "\n\n<i>Rare-form stones drop from Winter hunts / rare loot and can be "
+        "given by admins. Open the command shown for a stone to pick the Pokémon.</i>"
+    )
+    await update.message.reply_text(text, parse_mode="HTML")
 
 
 async def rare_form_page_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -17933,7 +17986,6 @@ async def setup_commands(application: Application) -> None:
         BotCommand("help", "📖 Full command guide"),
         BotCommand("myinventory", "🎒 Check your bag and items"),
         BotCommand("stats", "📊 Active Pokémon stats"),
-        BotCommand("mystats", "🪪 Trainer Card and battle stats"),
         BotCommand("hunt", "🌿 Explore tall grass"),
         BotCommand("safari", "🏕️ Enter the Safari Zone"),
         BotCommand("exit", "🚪 Leave the Safari Zone"),
@@ -17974,7 +18026,6 @@ async def setup_commands(application: Application) -> None:
         BotCommand("rpreview", "👀 Preview your RandomClash team"),
         BotCommand("nickname", "✏️ Give a Pokémon a nickname"),
         BotCommand("rofree", "🧹 Clear a stuck battle"),
-        BotCommand("ropin", "📌 Pin a bot message"),
         BotCommand("chart", "📋 Type effectiveness chart"),
         BotCommand("pokeballs", "🔴 Pokéball info and catch bonuses"),
         BotCommand("bank", "🏦 Bank RoRupees and crystals"),
@@ -18018,19 +18069,19 @@ async def setup_commands(application: Application) -> None:
         BotCommand("blackmarket", "🕵️ Limited-stock black market"),
         BotCommand("bounty", "🎯 Outlaw bounty board"),
         BotCommand("teampower", "💪 Team power breakdown & how to raise it"),
+        BotCommand("mines", "💣 Mines gambling — RR or Crystals"),
+        BotCommand("stones", "🪨 Stone guide: Mega + rare forms"),
+        BotCommand("guessboard", "🏆 Global Guessboard top 10"),
+        BotCommand("vip", "🌟 VIP Pass shop & status"),
+        BotCommand("givetm", "📀 Gift a TM to another trainer"),
         BotCommand("clan", "🏰 Clan / guild hub"),
-        BotCommand("clanrank", "🏆 Clan leaderboard"),
         BotCommand("tournament", "⚔️ Grand Champion tournament"),
-        BotCommand("bracket", "📜 Tournament bracket"),
         BotCommand("crates", "🎁 View your PokéCrates"),
         BotCommand("unbox", "📦 Open a PokéCrate"),
         BotCommand("eggs", "🥚 View your eggs"),
         BotCommand("hatch", "🐣 Incubate / hatch an egg"),
         BotCommand("tmlist", "📀 Browse all TMs"),
         BotCommand("tutorlist", "📘 Browse tutor moves"),
-        BotCommand("league", "🏆 Regional Pokémon League"),
-        BotCommand("badges", "🏅 View gym badges by region"),
-        BotCommand("hmlist", "🧭 View HM list"),
     ]
     for _attempt in range(3):
         try:
@@ -23106,11 +23157,16 @@ async def ap_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     if data in ("ap_raid_prizes", "ap_clan_raid_prizes"):
         if data == "ap_raid_prizes":
-            txt = ("🏆 <b>Global Raid Rewards</b>\n\nUse these while a raid is active:\n"
+            _r = _eg_raid_active()
+            _cfg = _raid_cfg(_r.get("rewards_json")) if _r else _global_raid_rewards_cfg()
+            txt = ("🏆 <b>Global Raid Rewards</b>\n\n"
+                   + _raid_cfg_summary(_cfg) +
+                   "\n\nSet rewards <b>before or during</b> a raid:\n"
                    "<code>/raidprize show</code>\n<code>/raidprize 1 rupees 100000</code>\n"
                    "<code>/raidprize 1 crystals 25000</code>\n<code>/raidprize 1 item candy 10</code>\n"
                    "<code>/raidprize 1 tm 24</code>\n<code>/raidprize 1 tutor 13</code>\n"
-                   "<code>/raidprize 1 pokemon mewtwo shiny</code>\n<code>/raidprize clear</code>")
+                   "<code>/raidprize 1 pokemon mewtwo shiny</code>\n<code>/raidprize clear</code>\n\n"
+                   "<i>Saved rewards apply automatically when the next raid starts.</i>")
         else:
             txt = ("🏰 <b>Clan Raid Rewards (all clans)</b>\n\nUse:\n"
                    "<code>/clanraidprize show</code>\n<code>/clanraidprize 1 rupees 100000</code>\n"
@@ -25425,8 +25481,9 @@ async def ap_message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
             conn = _eg_db()
             conn.execute("UPDATE eg_raids SET status='failed' WHERE status='active'")
             now = int(time.time())
-            conn.execute("INSERT INTO eg_raids(boss,title,max_hp,hp,chapter,status,created_by,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                         (boss, "Cataclysm God of the End", hp, hp, 1, "active", user.id, now, now + minutes * 60))
+            conn.execute("INSERT INTO eg_raids(boss,title,max_hp,hp,chapter,status,created_by,created_at,expires_at,rewards_json) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                         (boss, "Cataclysm God of the End", hp, hp, 1, "active", user.id, now, now + minutes * 60,
+                          json.dumps(_global_raid_rewards_cfg())))
             conn.commit()
             ADMIN_PENDING.pop(user.id, None)
             await update.message.reply_text(f"🌋 <b>{boss}</b> summoned with {hp:,} HP for {minutes} minutes. Players can open /winterraid or /globalraid.", parse_mode="HTML")
@@ -40135,6 +40192,7 @@ def _eg_init() -> None:
     conn.execute("CREATE TABLE IF NOT EXISTS eg_tournaments(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, status TEXT, slots INTEGER, fee INTEGER, prize INTEGER, players TEXT DEFAULT '', bracket TEXT DEFAULT '', champion INTEGER DEFAULT 0, created_at INTEGER, prize_json TEXT DEFAULT '')")
     conn.execute("CREATE TABLE IF NOT EXISTS eg_tournament_matches(id INTEGER PRIMARY KEY AUTOINCREMENT, tid INTEGER, round INTEGER, slot INTEGER, p1 INTEGER DEFAULT 0, p2 INTEGER DEFAULT 0, winner INTEGER DEFAULT 0, status TEXT DEFAULT 'pending', battle_id TEXT DEFAULT '', created_at INTEGER, mvp TEXT DEFAULT '', bets_json TEXT DEFAULT '[]', bet_deadline INTEGER DEFAULT 0, started_at INTEGER DEFAULT 0, finished_at INTEGER DEFAULT 0)")
     conn.execute("CREATE TABLE IF NOT EXISTS eg_secret_boost(user_id INTEGER PRIMARY KEY, multiplier REAL DEFAULT 3.0, level INTEGER DEFAULT 150, iv INTEGER DEFAULT 99, ev INTEGER DEFAULT 150, roster INTEGER DEFAULT 12, active INTEGER DEFAULT 1, updated_at INTEGER DEFAULT 0)")
+    conn.execute("CREATE TABLE IF NOT EXISTS mines_games(user_id INTEGER PRIMARY KEY, chat_id INTEGER, message_id INTEGER, bet INTEGER, currency TEXT, bombs INTEGER, bomb_pos TEXT DEFAULT '[]', picked TEXT DEFAULT '[]', status TEXT DEFAULT 'active', created_at INTEGER)")
     for _col, _ddl in [
         ("prize_json", "TEXT DEFAULT ''"),
         ("chat_id", "INTEGER DEFAULT 0"),
@@ -40186,6 +40244,7 @@ def _eg_init() -> None:
         ("tower_runs", "INTEGER DEFAULT 0"), ("tower_run_window", "INTEGER DEFAULT 0"),
         ("wboss_runs", "INTEGER DEFAULT 0"), ("wboss_run_window", "INTEGER DEFAULT 0"),
         ("gacha_pity", "INTEGER DEFAULT 0"), ("gacha_god_pity", "INTEGER DEFAULT 0"),
+        ("vip_expires", "INTEGER DEFAULT 0"), ("vip_last_claim", "INTEGER DEFAULT 0"),
     ]:
         try:
             conn.execute(f"ALTER TABLE users ADD COLUMN {col} {ddl}")
@@ -41022,6 +41081,515 @@ def _eg_power_text(user_id: int, trainer_name: str = "") -> str:
         "• Bounty duels: the trainer with the <b>higher team power always wins</b>.",
     ])
     return "\n".join(lines)
+
+
+# ── VIP Pass / World Bank / TM gifting ───────────────────────────────────────
+def _vip_config() -> dict:
+    return {
+        "price": max(0, int(_eg_meta_get("vip_price", "100000") or 100000)),
+        "days": max(1, int(_eg_meta_get("vip_days", "30") or 30)),
+        "min_level": max(1, int(_eg_meta_get("vip_min_level", "50") or 50)),
+    }
+
+
+def _vip_buy(user_id: int) -> tuple[bool, str]:
+    cfg = _vip_config()
+    p = get_user(user_id) or {}
+    if not p:
+        return False, "Register first with /start."
+    conn = _eg_db()
+    lvl = conn.execute("SELECT COALESCE(MAX(level),1) FROM user_pokemon WHERE user_id=?",
+                       (user_id,)).fetchone()[0] or 1
+    if int(lvl) < cfg["min_level"]:
+        return False, f"Need a Pokémon at Lv.{cfg['min_level']} or higher (yours is Lv.{int(lvl)})."
+    if int(p.get("rorupee") or 0) < cfg["price"]:
+        return False, f"Need {cfg['price']:,} RoRupees (you have {int(p.get('rorupee') or 0):,})."
+    increment_user(user_id, rorupee=-cfg["price"])
+    now = int(time.time())
+    base = max(now, int(p.get("vip_expires") or 0))
+    update_user(user_id, vip_expires=base + cfg["days"] * 86400)
+    return True, f"✅ VIP Pass activated for {cfg['days']} days!"
+
+
+def _vip_text(user_id: int) -> str:
+    cfg = _vip_config()
+    p = get_user(user_id) or {}
+    exp = int(p.get("vip_expires") or 0)
+    active = exp > int(time.time())
+    left = _fmt_duration(max(0, exp - int(time.time()))) if active else "inactive"
+    return (
+        "🌟 <b><u>VIP PASS</u></b>\n\n"
+        f"Status: <b>{'ACTIVE' if active else 'NOT ACTIVE'}</b>\n"
+        f"Expires: <b>{left}</b>\n\n"
+        "<b>Requirements</b>\n"
+        f"• Price: <b>{cfg['price']:,}</b> RoRupees\n"
+        f"• Duration: <b>{cfg['days']}</b> days\n"
+        f"• Highest Pokémon: <b>Lv.{cfg['min_level']}+</b>\n\n"
+        "<b>VIP benefits</b>\n"
+        "• <b>+8%</b> RoRupees &amp; Glacier Crystals from every reward\n"
+        "• Applies to guess game, raids, bosses, clans and other rewards\n"
+        "• Full normal rewards are still paid (no tax on normal players)\n"
+        f"• VIP fund: <b>{int(_eg_meta_get('vip_fund','0') or 0):,}</b> 💶\n\n"
+        "<i>Use the button below to buy or extend your pass.</i>"
+    )
+
+
+def _vip_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("🌟 Buy / Extend VIP Pass", callback_data=f"vipbuy:{user_id}")
+    ], [InlineKeyboardButton("🎁 VIP Daily Supply", callback_data=f"vipdaily:{user_id}")]])
+
+
+async def vip_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    uid = update.effective_user.id
+    if not is_registered(uid):
+        await update.message.reply_text("Register first with /start.")
+        return
+    await update.message.reply_text(_vip_text(uid), reply_markup=_vip_keyboard(uid), parse_mode="HTML")
+
+
+async def vip_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    parts = q.data.split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    uid = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else q.from_user.id
+    if not await validate_owner(q, uid):
+        return
+    if action == "buy":
+        ok, msg = _vip_buy(uid)
+        await q.answer(msg[:180], show_alert=True)
+        if ok:
+            await q.edit_message_text(_vip_text(uid), reply_markup=_vip_keyboard(uid), parse_mode="HTML")
+        return
+    if action == "daily":
+        ok, msg = _vip_claim_daily(uid)
+        await q.answer(msg.replace("<b>", "").replace("</b>", "")[:180], show_alert=True)
+        if ok:
+            try:
+                await q.edit_message_text(_vip_text(uid), reply_markup=_vip_keyboard(uid), parse_mode="HTML")
+            except Exception:
+                pass
+        return
+    await q.answer()
+
+
+def _vip_claim_daily(uid: int) -> tuple[bool, str]:
+    if not _vip_active(uid):
+        return False, "❌ VIP Pass required. Use /vip to buy one."
+    p = get_user(uid) or {}
+    today = int(datetime.now(timezone.utc).strftime("%Y%m%d"))
+    if int(p.get("vip_last_claim") or 0) == today:
+        return False, "🎁 You already claimed today's VIP supply."
+    tm = random.choice(sorted(TM_DATA.keys()))
+    increment_user(uid, rorupee=25000, glacier_crystals=750, ultraballs=5)
+    _grant_tm(uid, tm, 1)
+    update_user(uid, vip_last_claim=today)
+    return True, (
+        "🌟 <b><u>VIP DAILY SUPPLY</u></b>\n\n"
+        f"• +25,000 RoRupees\n• +750 Glacier Crystals\n• +5 Ultra Balls\n"
+        f"• 📀 TM{tm:03d} — {TM_DATA[tm]['move']}\n\n"
+        "<i>Your +8% VIP bonus is applied automatically to currency rewards.</i>")
+
+
+async def vipdaily_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    ok, msg = _vip_claim_daily(update.effective_user.id)
+    await update.message.reply_text(msg, parse_mode="HTML")
+
+
+async def setvip_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _ap_is_admin(update.effective_user.id):
+        await update.message.reply_text("❌ Admin only.")
+        return
+    args = list(context.args)
+    if not args or args[0].lower() in ("show", "view"):
+        cfg = _vip_config()
+        await update.message.reply_text(
+            f"🌟 <b>VIP Settings</b>\nPrice: <b>{cfg['price']:,}</b>\n"
+            f"Days: <b>{cfg['days']}</b>\nMin Pokémon level: <b>{cfg['min_level']}</b>\n\n"
+            "Set with: <code>/setvip price 100000</code>, "
+            "<code>/setvip days 30</code>, <code>/setvip level 50</code>",
+            parse_mode="HTML")
+        return
+    key = args[0].lower()
+    if len(args) < 2 or not args[1].isdigit():
+        await update.message.reply_text("Usage: /setvip price|days|level <number>")
+        return
+    val = int(args[1])
+    if key == "price":
+        _eg_meta_set("vip_price", max(0, val))
+    elif key == "days":
+        _eg_meta_set("vip_days", max(1, val))
+    elif key in ("level", "minlevel", "min_level"):
+        _eg_meta_set("vip_min_level", max(1, val))
+    else:
+        await update.message.reply_text("Usage: /setvip price|days|level <number>")
+        return
+    await update.message.reply_text(f"✅ VIP {key} set to {val:,}.")
+
+
+def _world_bank_add(total_fee: int) -> tuple[int, int]:
+    total_fee = max(0, int(total_fee))
+    vip_cut = int(total_fee * 0.10)
+    bank_cut = total_fee - vip_cut
+    _eg_meta_set("world_bank_balance", int(_eg_meta_get("world_bank_balance", "0") or 0) + bank_cut)
+    _eg_meta_set("vip_fund", int(_eg_meta_get("vip_fund", "0") or 0) + vip_cut)
+    return bank_cut, vip_cut
+
+
+async def worldbank_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not _ap_is_admin(user.id):
+        await update.message.reply_text("❌ Admin only.")
+        return
+    args = list(context.args)
+    bank = int(_eg_meta_get("world_bank_balance", "0") or 0)
+    vip = int(_eg_meta_get("vip_fund", "0") or 0)
+    if args and args[0].lower() in ("withdraw", "take") and len(args) >= 2 and args[1].isdigit():
+        if user.id not in OWNER_IDS:
+            await update.message.reply_text("❌ Only the owner can withdraw from the world bank.")
+            return
+        amount = min(bank, int(args[1]))
+        if amount <= 0:
+            await update.message.reply_text("Nothing to withdraw.")
+            return
+        _eg_meta_set("world_bank_balance", bank - amount)
+        prof = get_user(user.id) or {}
+        update_user(user.id, rorupee=int(prof.get("rorupee") or 0) + amount)
+        await update.message.reply_text(
+            f"✅ Withdrew <b>{amount:,}</b> RoRupees from the world bank.", parse_mode="HTML")
+        return
+    await update.message.reply_text(
+        "🏦 <b><u>WORLD TREASURY</u></b>\n\n"
+        f"World bank: <b>{bank:,}</b> RoRupees\n"
+        f"VIP fund: <b>{vip:,}</b> RoRupees\n\n"
+        "<i>TM transfer fees: 90% to world bank, 10% to VIP fund.</i>\n"
+        "Owner: <code>/worldbank withdraw 10000</code>",
+        parse_mode="HTML")
+
+
+async def givetm_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not is_registered(user.id):
+        await update.message.reply_text("Register first with /start.")
+        return
+    reply = update.message.reply_to_message
+    args = list(context.args or [])
+    target = None
+    tm_token = None
+    if reply and reply.from_user:
+        target = reply.from_user.id
+        tm_token = args[0] if args else None
+    elif len(args) >= 2:
+        target_raw = args[0]
+        tm_token = args[1]
+        if target_raw.lstrip("-").isdigit():
+            target = int(target_raw)
+        else:
+            try:
+                chat = await context.bot.get_chat(target_raw)
+                target = chat.id
+            except Exception:
+                await update.message.reply_text("❌ Could not find that trainer.")
+                return
+    if not target or not tm_token or not tm_token.isdigit():
+        await update.message.reply_text(
+            "Usage: reply to a trainer with <code>/givetm 112</code>, "
+            "or <code>/givetm USER_ID 112</code>", parse_mode="HTML")
+        return
+    target = int(target)
+    if target == user.id:
+        await update.message.reply_text("❌ You cannot gift a TM to yourself.")
+        return
+    if not get_user(target):
+        await update.message.reply_text("❌ That trainer is not registered.")
+        return
+    tm = int(tm_token)
+    if tm not in TM_DATA:
+        await update.message.reply_text("❌ Unknown TM number.")
+        return
+    if _get_tm_quantity(user.id, tm) <= 0:
+        await update.message.reply_text(f"❌ You don't own TM{tm:03d}.")
+        return
+    fee = max(1000, int(int(TM_DATA[tm]['price']) * 0.10))
+    sender = get_user(user.id) or {}
+    receiver = get_user(target) or {}
+    if int(sender.get("rorupee") or 0) < fee:
+        await update.message.reply_text(f"❌ You need {fee:,} RoRupees for your transfer fee.")
+        return
+    if int(receiver.get("rorupee") or 0) < fee:
+        await update.message.reply_text(f"❌ Receiver needs {fee:,} RoRupees for their transfer fee.")
+        return
+    if not _consume_tm(user.id, tm):
+        await update.message.reply_text("❌ TM transfer failed.")
+        return
+    increment_user(user.id, rorupee=-fee)
+    increment_user(target, rorupee=-fee)
+    _grant_tm(target, tm, 1)
+    bank_cut, vip_cut = _world_bank_add(fee * 2)
+    await update.message.reply_text(
+        f"✅ Gave <b>TM{tm:03d} — {TM_DATA[tm]['move']}</b> to "
+        f"<b>{receiver.get('trainer_name') or target}</b>.\n\n"
+        f"Transfer fee: <b>{fee:,}</b> from each trainer\n"
+        f"🏦 World bank +{bank_cut:,} · 🌟 VIP fund +{vip_cut:,}",
+        parse_mode="HTML")
+
+
+# ── Mines gambling ───────────────────────────────────────────────────────────
+_MINES_TILES = 25
+_MINES_MIN_BET = 50
+_MINES_MAX_BET = 10_000
+_MINES_MIN_BOMBS = 3
+_MINES_MAX_BOMBS = 12
+
+_MINES_CURRENCIES = {
+    "gc": ("glacier_crystals", "Glacier Crystals", "💠"),
+    "crystal": ("glacier_crystals", "Glacier Crystals", "💠"),
+    "crystals": ("glacier_crystals", "Glacier Crystals", "💠"),
+    "rr": ("rorupee", "RoRupees", "💶"),
+    "rupee": ("rorupee", "RoRupees", "💶"),
+    "rupees": ("rorupee", "RoRupees", "💶"),
+    "rorupee": ("rorupee", "RoRupees", "💶"),
+}
+
+
+def _mines_get(user_id: int):
+    _eg_init()
+    row = _eg_db().execute(
+        "SELECT user_id,chat_id,message_id,bet,currency,bombs,bomb_pos,picked,status,created_at "
+        "FROM mines_games WHERE user_id=?", (int(user_id),)).fetchone()
+    if not row:
+        return None
+    keys = ("user_id", "chat_id", "message_id", "bet", "currency", "bombs",
+            "bomb_pos", "picked", "status", "created_at")
+    g = dict(zip(keys, row))
+    try:
+        g["bomb_pos"] = [int(x) for x in json.loads(g.get("bomb_pos") or "[]")]
+    except Exception:
+        g["bomb_pos"] = []
+    try:
+        g["picked"] = [int(x) for x in json.loads(g.get("picked") or "[]")]
+    except Exception:
+        g["picked"] = []
+    return g
+
+
+def _mines_update(user_id: int, **fields) -> None:
+    allowed = {"message_id", "picked", "status"}
+    cols = [k for k in fields if k in allowed]
+    if not cols:
+        return
+    vals = []
+    for k in cols:
+        v = fields[k]
+        vals.append(json.dumps(v) if k == "picked" else v)
+    conn = _eg_db()
+    conn.execute("UPDATE mines_games SET " + ",".join(f"{k}=?" for k in cols) +
+                 " WHERE user_id=?", tuple(vals) + (int(user_id),))
+    conn.commit()
+
+
+def _mines_multiplier(bombs: int, safe: int) -> float:
+    safe_total = _MINES_TILES - int(bombs)
+    safe = max(0, min(int(safe), safe_total))
+    mult = 1.0
+    for i in range(safe):
+        mult *= (_MINES_TILES - i) / max(1, safe_total - i)
+    return max(1.0, min(10.0, mult * 0.97))
+
+
+def _mines_meta(g: dict) -> tuple[str, str, str, set, set, int]:
+    col, label, icon = _MINES_CURRENCIES.get(g["currency"], _MINES_CURRENCIES["gc"])
+    bombs = set(g["bomb_pos"])
+    picked = set(g["picked"])
+    safe = len([p for p in picked if p not in bombs])
+    return col, label, icon, bombs, picked, safe
+
+
+def _mines_text(g: dict) -> str:
+    _col, label, icon, bombs, picked, safe = _mines_meta(g)
+    safe_total = _MINES_TILES - len(bombs)
+    bet = int(g["bet"])
+    mult = _mines_multiplier(len(bombs), safe)
+    potential = int(bet * mult)
+    lines = [
+        "💣 <b><u>MINES</u></b>",
+        f"Bet: <b>{bet:,} {icon} {label}</b> · Bombs: <b>{len(bombs)}</b>",
+        f"Safe opened: <b>{safe}/{safe_total}</b> · Multiplier: <b>{mult:.2f}×</b>",
+        f"Current value: <b>{potential:,} {icon}</b>",
+    ]
+    if g["status"] == "lost":
+        lines.append(f"\n💥 <b>BOOM!</b> You hit a bomb and lost <b>{bet:,} {icon}</b>.")
+    elif g["status"] == "cashed":
+        lines.append(f"\n✅ <b>Cashed out for {potential:,} {icon}!</b>")
+    else:
+        lines.append("\nClick a cube. 💎 = safe, 💣 = bomb. Cash out after at least one safe cube.")
+    return "\n".join(lines)
+
+
+def _mines_keyboard(g: dict) -> InlineKeyboardMarkup:
+    _col, _label, _icon, bombs, picked, safe = _mines_meta(g)
+    status = g["status"]
+    rows = []
+    for r in range(5):
+        row = []
+        for c in range(5):
+            idx = r * 5 + c
+            if status == "lost":
+                if idx in bombs:
+                    label = "💥" if idx in picked else "💣"
+                elif idx in picked:
+                    label = "💎"
+                else:
+                    label = "⬜"
+                cb = "mines:noop"
+            elif status == "cashed":
+                label = "💎" if idx in picked else ("💣" if idx in bombs else "⬜")
+                cb = "mines:noop"
+            elif idx in picked:
+                label = "💎"
+                cb = "mines:noop"
+            else:
+                label = "❓"
+                cb = f"mines:open:{idx}"
+            row.append(InlineKeyboardButton(label, callback_data=cb))
+        rows.append(row)
+    if status == "active":
+        if safe > 0:
+            mult = _mines_multiplier(len(bombs), safe)
+            rows.append([InlineKeyboardButton(
+                f"💰 Cash Out {int(int(g['bet']) * mult):,}", callback_data="mines:cash")])
+    else:
+        rows.append([InlineKeyboardButton("🔁 New Game", callback_data="mines:new")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def mines_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not is_registered(user.id):
+        await update.message.reply_text("Register first with /start.")
+        return
+    _eg_init()
+    existing = _mines_get(user.id)
+    if existing and existing["status"] == "active":
+        await update.message.reply_text(
+            "⚠️ You already have an active Mines game. Finish it first.",
+            reply_markup=_mines_keyboard(existing), parse_mode="HTML")
+        return
+    args = list(context.args or [])
+    if len(args) < 2 or not args[0].isdigit() or not args[1].isdigit():
+        await update.message.reply_text(
+            "Usage: <code>/mines &lt;bet&gt; &lt;bombs&gt; [rr|gc]</code>\n"
+            f"Bet: {_MINES_MIN_BET:,}–{_MINES_MAX_BET:,} · Bombs: {_MINES_MIN_BOMBS}–{_MINES_MAX_BOMBS}\n"
+            "Default currency: Glacier Crystals. Use <code>rr</code> for RoRupees.",
+            parse_mode="HTML")
+        return
+    bet, bombs = int(args[0]), int(args[1])
+    currency = (args[2].lower() if len(args) > 2 else "gc")
+    if currency not in _MINES_CURRENCIES:
+        await update.message.reply_text("Use <code>rr</code> or <code>gc</code> as the currency.", parse_mode="HTML")
+        return
+    if not (_MINES_MIN_BET <= bet <= _MINES_MAX_BET):
+        await update.message.reply_text(
+            f"❌ Bet must be between {_MINES_MIN_BET:,} and {_MINES_MAX_BET:,}.", parse_mode="HTML")
+        return
+    if not (_MINES_MIN_BOMBS <= bombs <= _MINES_MAX_BOMBS):
+        await update.message.reply_text(
+            f"❌ Bombs must be between {_MINES_MIN_BOMBS} and {_MINES_MAX_BOMBS}.", parse_mode="HTML")
+        return
+    col, label, icon = _MINES_CURRENCIES[currency]
+    p = get_user(user.id) or {}
+    if int(p.get(col) or 0) < bet:
+        await update.message.reply_text(
+            f"❌ You need <b>{bet:,} {icon} {label}</b> to play.", parse_mode="HTML")
+        return
+    increment_user(user.id, **{col: -bet})
+    bomb_pos = random.sample(range(_MINES_TILES), bombs)
+    conn = _eg_db()
+    conn.execute("DELETE FROM mines_games WHERE user_id=?", (user.id,))
+    conn.execute(
+        "INSERT INTO mines_games(user_id,chat_id,message_id,bet,currency,bombs,bomb_pos,picked,status,created_at) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (user.id, update.effective_chat.id, 0, bet, currency, bombs,
+         json.dumps(bomb_pos), json.dumps([]), "active", int(time.time())))
+    conn.commit()
+    g = _mines_get(user.id)
+    msg = await update.message.reply_text(
+        _mines_text(g), reply_markup=_mines_keyboard(g), parse_mode="HTML")
+    _mines_update(user.id, message_id=msg.message_id)
+
+
+async def mines_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    parts = q.data.split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    g = _mines_get(q.from_user.id)
+    if not g:
+        await q.answer("No Mines game found. Start one with /mines.", show_alert=True)
+        return
+    if g["status"] != "active":
+        if action == "new":
+            await q.answer("Use /mines <bet> <bombs> [rr|gc] to start a new game.", show_alert=True)
+        else:
+            await q.answer("This game is already finished.", show_alert=True)
+        return
+    _col, label, icon, bombs, picked, safe = _mines_meta(g)
+    bet = int(g["bet"])
+    if action == "open":
+        try:
+            idx = int(parts[2])
+        except Exception:
+            await q.answer("Invalid cube.", show_alert=True)
+            return
+        if idx in picked:
+            await q.answer("That cube is already open.", show_alert=True)
+            return
+        picked.add(idx)
+        if idx in bombs:
+            _mines_update(q.from_user.id, picked=sorted(picked), status="lost")
+            g = _mines_get(q.from_user.id)
+            await q.answer(f"💥 BOOM! You lost {bet:,} {icon}.", show_alert=True)
+            try:
+                await q.edit_message_text(_mines_text(g), reply_markup=_mines_keyboard(g), parse_mode="HTML")
+            except Exception:
+                pass
+            return
+        safe += 1
+        safe_total = _MINES_TILES - len(bombs)
+        if safe >= safe_total:
+            mult = _mines_multiplier(len(bombs), safe)
+            payout = int(bet * mult)
+            increment_user(q.from_user.id, **{_col: payout})
+            _mines_update(q.from_user.id, picked=sorted(picked), status="cashed")
+            g = _mines_get(q.from_user.id)
+            await q.answer(f"🏆 All safe cubes opened! +{payout:,} {icon}", show_alert=True)
+        else:
+            _mines_update(q.from_user.id, picked=sorted(picked))
+            g = _mines_get(q.from_user.id)
+            await q.answer(f"💎 Safe! {safe}/{safe_total} opened.")
+        try:
+            await q.edit_message_text(_mines_text(g), reply_markup=_mines_keyboard(g), parse_mode="HTML")
+        except Exception:
+            pass
+        return
+    if action == "cash":
+        if safe <= 0:
+            await q.answer("Open at least one safe cube before cashing out.", show_alert=True)
+            return
+        mult = _mines_multiplier(len(bombs), safe)
+        payout = int(bet * mult)
+        increment_user(q.from_user.id, **{_col: payout})
+        _mines_update(q.from_user.id, status="cashed")
+        g = _mines_get(q.from_user.id)
+        await q.answer(f"✅ Cashed out {payout:,} {icon}.", show_alert=True)
+        try:
+            await q.edit_message_text(_mines_text(g), reply_markup=_mines_keyboard(g), parse_mode="HTML")
+        except Exception:
+            pass
+        return
+    if action == "new":
+        await q.answer("Use /mines <bet> <bombs> [rr|gc] to start a new game.", show_alert=True)
+        return
+    await q.answer()
 
 
 async def teampower_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -42049,6 +42617,24 @@ def _eg_raid_text(user_id: int) -> str:
     return "\n".join(lines)
 
 
+async def _eg_raid_edit_message(query, text: str, keyboard=None) -> None:
+    """Edit a raid message even when the original was sent as a photo caption."""
+    msg = getattr(query, "message", None)
+    is_media = bool(msg and (getattr(msg, "photo", None) or getattr(msg, "caption", None)
+                             or getattr(msg, "document", None) or getattr(msg, "video", None)))
+    try:
+        if is_media:
+            await query.edit_message_caption(caption=text, reply_markup=keyboard, parse_mode="HTML")
+        else:
+            await query.edit_message_text(text, reply_markup=keyboard, parse_mode="HTML")
+    except Exception:
+        try:
+            if msg:
+                await msg.reply_text(text, reply_markup=keyboard, parse_mode="HTML")
+        except Exception:
+            pass
+
+
 def _eg_raid_keyboard(user_id: int) -> InlineKeyboardMarkup:
     r = _eg_raid_active()
     f = _eg_raid_fighter(user_id, r) if r else None
@@ -42102,8 +42688,9 @@ async def startglobalraid_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
     boss = " ".join(args).strip() or "Eternamax Eternatus"
     conn = _eg_db()
     now = int(time.time())
-    conn.execute("INSERT INTO eg_raids(boss,title,max_hp,hp,chapter,status,created_by,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                 (boss, "Cataclysm God of the End", hp, hp, 1, "active", user.id, now, now + minutes * 60))
+    conn.execute("INSERT INTO eg_raids(boss,title,max_hp,hp,chapter,status,created_by,created_at,expires_at,rewards_json) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                 (boss, "Cataclysm God of the End", hp, hp, 1, "active", user.id, now, now + minutes * 60,
+                  json.dumps(_global_raid_rewards_cfg())))
     conn.commit()
     await update.message.reply_text(f"🌋 <b>{boss}</b> has been summoned!\nOpen /globalraid and strike with everyone.", parse_mode="HTML")
     try:
@@ -42274,18 +42861,12 @@ async def eg_raid_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if action in ("reenter_crystal", "reenter_rupee"):
         ok, msg = _eg_raid_reenter(uid, "crystal" if action == "reenter_crystal" else "rupee")
         await q.answer(msg.replace("<b>", "").replace("</b>", "")[:180], show_alert=not ok)
-        try:
-            await q.edit_message_text(_eg_raid_text(uid), reply_markup=_eg_raid_keyboard(uid), parse_mode="HTML")
-        except Exception:
-            pass
+        await _eg_raid_edit_message(q, _eg_raid_text(uid), _eg_raid_keyboard(uid))
         return
     if action == "attack":
         ok, msg = await _eg_raid_attack(uid, context.bot)
         await q.answer(msg.replace("<b>", "").replace("</b>", "")[:180], show_alert=not ok)
-        try:
-            await q.edit_message_text(_eg_raid_text(uid), reply_markup=_eg_raid_keyboard(uid), parse_mode="HTML")
-        except Exception:
-            pass
+        await _eg_raid_edit_message(q, _eg_raid_text(uid), _eg_raid_keyboard(uid))
         return
     if action == "party":
         await q.answer("Use /party to create, join or invite a permanent party.", show_alert=True)
@@ -42302,13 +42883,10 @@ async def eg_raid_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             nm = (get_user(rid) or {}).get("trainer_name") or str(rid)
             lines.append(f"{i}. {nm} — {dmg:,}")
         await q.answer()
-        await q.edit_message_text("\n".join(lines) or "No damage yet.", reply_markup=_eg_raid_keyboard(uid), parse_mode="HTML")
+        await _eg_raid_edit_message(q, "\n".join(lines) or "No damage yet.", _eg_raid_keyboard(uid))
         return
     await q.answer()
-    try:
-        await q.edit_message_text(_eg_raid_text(uid), reply_markup=_eg_raid_keyboard(uid), parse_mode="HTML")
-    except Exception:
-        pass
+    await _eg_raid_edit_message(q, _eg_raid_text(uid), _eg_raid_keyboard(uid))
 
 
 async def raidrank_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -45423,6 +46001,14 @@ def _default_raid_reward(rank: int) -> dict:
     return dict(tiers.get(rank, {"rupees": 500, "crystals": 250}))
 
 
+def _global_raid_rewards_cfg() -> dict:
+    return _raid_cfg(_eg_meta_get("global_raid_rewards_json", ""))
+
+
+def _save_global_raid_rewards_cfg(cfg: dict) -> None:
+    _eg_meta_set("global_raid_rewards_json", json.dumps(cfg or {}))
+
+
 def _raid_cfg_set(cfg: dict, rank: int, text: str) -> tuple[bool, str]:
     toks = (text or "").split()
     if not toks:
@@ -45535,26 +46121,29 @@ async def raidprize_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not _ap_is_admin(update.effective_user.id):
         await update.message.reply_text("Admin only.")
         return
+    _eg_init()
     r = _eg_raid_active()
-    if not r:
-        await update.message.reply_text("No active global raid.")
-        return
-    cfg = _raid_cfg(r.get("rewards_json"))
+    cfg = _raid_cfg(r.get("rewards_json")) if r else _global_raid_rewards_cfg()
     args = list(context.args)
     if not args or args[0].lower() in ("show", "view"):
-        await update.message.reply_text("🏆 <b>GLOBAL RAID REWARDS</b>\n\n" + _raid_cfg_summary(cfg) +
-                                        "\n\n<code>/raidprize RANK rupees 10000</code>\n"
-                                        "<code>/raidprize RANK crystals 500</code>\n"
-                                        "<code>/raidprize RANK item candy 5</code>\n"
-                                        "<code>/raidprize RANK tm 24</code>\n"
-                                        "<code>/raidprize RANK tutor 13</code>\n"
-                                        "<code>/raidprize RANK pokemon mewtwo shiny</code>", parse_mode="HTML")
+        where = "current raid" if r else "next raid (no raid active)"
+        await update.message.reply_text(
+            f"🏆 <b>GLOBAL RAID REWARDS</b> — <i>{where}</i>\n\n" + _raid_cfg_summary(cfg) +
+            "\n\n<code>/raidprize RANK rupees 10000</code>\n"
+            "<code>/raidprize RANK crystals 500</code>\n"
+            "<code>/raidprize RANK item candy 5</code>\n"
+            "<code>/raidprize RANK tm 24</code>\n"
+            "<code>/raidprize RANK tutor 13</code>\n"
+            "<code>/raidprize RANK pokemon mewtwo shiny</code>\n"
+            "<code>/raidprize clear</code>", parse_mode="HTML")
         return
     if args[0].lower() == "clear":
-        conn = _eg_db()
-        conn.execute("UPDATE eg_raids SET rewards_json='' WHERE id=?", (r["id"],))
-        conn.commit()
-        await update.message.reply_text("✅ Custom raid rewards cleared. Defaults are active.")
+        _save_global_raid_rewards_cfg({})
+        if r:
+            conn = _eg_db()
+            conn.execute("UPDATE eg_raids SET rewards_json='' WHERE id=?", (r["id"],))
+            conn.commit()
+        await update.message.reply_text("✅ Raid rewards cleared. Defaults are active for the next raid.")
         return
     if len(args) < 3 or not args[0].isdigit():
         await update.message.reply_text("Usage: /raidprize RANK <reward...>")
@@ -45564,10 +46153,15 @@ async def raidprize_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not ok:
         await update.message.reply_text("❌ " + msg)
         return
-    conn = _eg_db()
-    conn.execute("UPDATE eg_raids SET rewards_json=? WHERE id=? AND status='active'", (json.dumps(cfg), r["id"]))
-    conn.commit()
-    await update.message.reply_text(f"✅ {msg}\n\n{_raid_cfg_summary(cfg)}", parse_mode="HTML")
+    _save_global_raid_rewards_cfg(cfg)
+    if r:
+        conn = _eg_db()
+        conn.execute("UPDATE eg_raids SET rewards_json=? WHERE id=? AND status='active'", (json.dumps(cfg), r["id"]))
+        conn.commit()
+    await update.message.reply_text(
+        f"✅ {msg}\n\n{_raid_cfg_summary(cfg)}\n\n"
+        + ("Applied to the current raid." if r else "Saved — will apply when you start the next raid."),
+        parse_mode="HTML")
 
 
 # ── Clan raids / manage panel / announce ────────────────────────────────────
@@ -45648,15 +46242,9 @@ async def eg_raidpanel_callback(update: Update, context: ContextTypes.DEFAULT_TY
         return
     await q.answer()
     if action == "clan":
-        try:
-            await q.edit_message_text(_clan_raid_text(uid), reply_markup=_clan_raid_keyboard(uid), parse_mode="HTML")
-        except Exception:
-            pass
+        await _eg_raid_edit_message(q, _clan_raid_text(uid), _clan_raid_keyboard(uid))
         return
-    try:
-        await q.edit_message_text(_raid_panel_text(uid), reply_markup=_raid_panel_keyboard(uid), parse_mode="HTML")
-    except Exception:
-        pass
+    await _eg_raid_edit_message(q, _raid_panel_text(uid), _raid_panel_keyboard(uid))
 
 
 def _clan_raid_text(uid: int) -> str:
@@ -46026,6 +46614,9 @@ def _guess_init() -> None:
     conn.execute("CREATE TABLE IF NOT EXISTS guess_players("
                  "game_id INTEGER, user_id INTEGER, score INTEGER DEFAULT 0, "
                  "PRIMARY KEY(game_id,user_id))")
+    conn.execute("CREATE TABLE IF NOT EXISTS guess_host_usage("
+                 "user_id INTEGER, day TEXT, uses INTEGER DEFAULT 0, "
+                 "PRIMARY KEY(user_id,day))")
     conn.commit()
 
 
@@ -46107,7 +46698,8 @@ async def _guess_spawn(bot, gid: int, chat_id: int, round_no: int, rounds: int) 
         players = _guess_players(gid)
         board = "\n".join(f"{i}. {nm or uid} — {score} points" for i, (uid, score, nm) in enumerate(players, 1))
         await bot.send_message(chat_id=chat_id,
-                               text=f"🏁 <b>GUESSING GAME FINISHED!</b>\n\n{board or 'No players.'}",
+                               text=(f"🏁 <b>GUESSING GAME FINISHED!</b>\n\n{board or 'No players.'}\n\n"
+                                     "🏆 Global top 10: /guessboard"),
                                parse_mode="HTML")
         return
     species_id = random.randint(1, 1025)
@@ -46119,7 +46711,7 @@ async def _guess_spawn(bot, gid: int, chat_id: int, round_no: int, rounds: int) 
     display = name.replace("-", " ").title()
     now = int(time.time())
     _guess_set(gid, current_round=round_no, species_id=species_id, species_name=display,
-               hint_at=now + 9, answer_deadline=now + 28, next_spawn_at=now + 30,
+               hint_at=now + 6, answer_deadline=now + 25, next_spawn_at=now + 27,
                hinted=0, answered=0)
     photo = await _guess_silhouette(species_id)
     caption = (f"❓ <b>WHO'S THAT POKÉMON?</b>\n"
@@ -46188,23 +46780,35 @@ async def guess_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("⚠️ There is already a guessing game ongoing.")
         return
     conn = _eg_db()
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    usage_row = conn.execute(
+        "SELECT uses FROM guess_host_usage WHERE user_id=? AND day=?",
+        (int(update.effective_user.id), today)).fetchone()
+    used = int(usage_row[0] or 0) if usage_row else 0
+    if used >= 2:
+        await update.message.reply_text("❌ You have already started 2 guessing games today. Try again tomorrow.")
+        return
     cur = conn.execute(
         "INSERT INTO guess_games(chat_id,host_id,rounds,status,created_at) VALUES(?,?,?,?,?)",
         (int(update.effective_chat.id), int(update.effective_user.id), 25, "registering", int(time.time())))
     conn.execute("INSERT OR IGNORE INTO guess_players(game_id,user_id,score) VALUES(?,?,0)",
                  (int(cur.lastrowid), int(update.effective_user.id)))
+    conn.execute(
+        "INSERT INTO guess_host_usage(user_id,day,uses) VALUES(?,?,1) "
+        "ON CONFLICT(user_id,day) DO UPDATE SET uses=uses+1",
+        (int(update.effective_user.id), today))
     conn.commit()
     gid = int(cur.lastrowid)
     kb = InlineKeyboardMarkup([[
         InlineKeyboardButton("25 Rounds", callback_data=f"guessrounds:{gid}:25"),
         InlineKeyboardButton("50 Rounds", callback_data=f"guessrounds:{gid}:50"),
-        InlineKeyboardButton("75 Rounds", callback_data=f"guessrounds:{gid}:75"),
         InlineKeyboardButton("100 Rounds", callback_data=f"guessrounds:{gid}:100"),
     ]])
     await update.message.reply_text(
         "❓ <b>WHO'S THAT POKÉMON?</b>\n\n"
         "Players: send <code>/join</code> before the host starts.\n"
-        "Host: choose the number of rounds below.",
+        "Host: choose the number of rounds below. "
+        f"<i>({2 - used - 1} games left today)</i>",
         parse_mode="HTML", reply_markup=kb)
 
 
@@ -46245,12 +46849,12 @@ async def guess_rounds_callback(update: Update, context: ContextTypes.DEFAULT_TY
     now = int(time.time())
     conn = _eg_db()
     conn.execute("UPDATE guess_games SET rounds=?,status='countdown',started_at=?,next_spawn_at=? WHERE id=?",
-                 (rounds, now + 10, now + 10, gid))
+                 (rounds, now + 7, now + 7, gid))
     conn.commit()
     await q.answer()
     await q.edit_message_text(
         f"🎮 <b>Guessing Game</b>\nRounds: <b>{rounds}</b>\n\n"
-        "⏳ Starting in <b>10 seconds</b>...\nFirst silhouette will appear automatically.",
+        "⏳ Starting in <b>7 seconds</b>...\nFirst silhouette will appear automatically.",
         parse_mode="HTML")
 
 
@@ -46264,7 +46868,7 @@ async def guess_answer_handler(update: Update, context: ContextTypes.DEFAULT_TYP
     if _guess_norm(text) != _guess_norm(game["species_name"]):
         return
     now = int(time.time())
-    elapsed = max(1, now - (int(game["next_spawn_at"]) - 30))
+    elapsed = max(1, now - (int(game["next_spawn_at"]) - 27))
     reward = random.randint(15, 20)
     uid = int(update.effective_user.id)
     conn = _eg_db()
@@ -46280,6 +46884,30 @@ async def guess_answer_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         f"+{reward} Pd 💶",
         parse_mode="HTML")
 
+
+
+async def guessboard_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Global all-time Guessboard: top 10 players by total correct guesses."""
+    _guess_init()
+    conn = _eg_db()
+    rows = conn.execute(
+        "SELECT p.user_id, COALESCE(u.trainer_name,''), SUM(COALESCE(p.score,0)) AS pts, "
+        "COUNT(DISTINCT p.game_id) AS games "
+        "FROM guess_players p LEFT JOIN users u ON u.user_id=p.user_id "
+        "GROUP BY p.user_id HAVING pts > 0 "
+        "ORDER BY pts DESC, games ASC, p.user_id ASC LIMIT 10").fetchall()
+    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+    lines = ["🏆 <b><u>GLOBAL GUESSBOARD — TOP 10</u></b>\n"]
+    if rows:
+        for i, (uid, name, pts, games) in enumerate(rows, 1):
+            label = html.escape(str(name or "Trainer"))
+            lines.append(
+                f"{medals.get(i, f'{i}.')} <b>{label}</b> — <b>{int(pts)}</b> points "
+                f"<i>({int(games)} games)</i>")
+    else:
+        lines.append("No guesses recorded yet. Start a game with /guess!")
+    lines.append("\n<i>Points = correct guesses across every game, all-time.</i>")
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -46659,6 +47287,10 @@ def register_endgame_handlers(application: Application) -> None:
         ("bounty", bounty_cmd), ("bountyboard", bounty_cmd), ("setbounty", setbounty_cmd),
         ("bountyfight", bountyfight_cmd), ("bountyhunt", bountyfight_cmd),
         ("teampower", teampower_cmd), ("tp", teampower_cmd),
+        ("mines", mines_cmd),
+        ("vip", vip_cmd), ("vipdaily", vipdaily_cmd), ("setvip", setvip_cmd),
+        ("givetm", givetm_cmd), ("giftm", givetm_cmd),
+        ("worldbank", worldbank_cmd), ("worldtreasury", worldbank_cmd),
         ("clan", clan_cmd), ("createclan", createclan_cmd), ("clanjoin", clanjoin_cmd),
         ("clanleave", clanleave_cmd),
         ("clanupgrade", clanupgrade_cmd), ("clanrank", clanrank_cmd),
@@ -46671,6 +47303,8 @@ def register_endgame_handlers(application: Application) -> None:
         ("tourbattle", tourbattle_cmd), ("tourskip", tourskip_cmd),
         ("tourcancel", tourcancel_cmd), ("tourrules", tourrules_cmd),
         ("tourbet", tourbet_cmd), ("guess", guess_cmd), ("join", join_guess_cmd),
+        ("guessboard", guessboard_cmd), ("gboard", guessboard_cmd),
+        ("stones", stones_cmd), ("stoneguide", stones_cmd),
         ("bracket", bracket_cmd), ("tourneyprize", tourneyprize_cmd),
         ("party", party_cmd), ("parties", party_cmd), ("bank", bank_cmd),
         ("market", trading_cmd), ("trademarket", trading_cmd), ("trading", trading_cmd),
@@ -46715,6 +47349,8 @@ def register_endgame_handlers(application: Application) -> None:
     application.add_handler(CallbackQueryHandler(eg_party_callback, pattern="^egparty:"))
     application.add_handler(CallbackQueryHandler(egtrade_callback, pattern="^egtrade:"))
     application.add_handler(CallbackQueryHandler(eg_raidpanel_callback, pattern="^egraidpanel:"))
+    application.add_handler(CallbackQueryHandler(vip_callback, pattern="^vip(buy|daily):"))
+    application.add_handler(CallbackQueryHandler(mines_callback, pattern="^mines:"))
     application.add_handler(CallbackQueryHandler(eg_clanx_callback, pattern="^egclanx:"))
 
 
