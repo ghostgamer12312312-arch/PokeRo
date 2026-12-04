@@ -806,6 +806,13 @@ except Exception as _turso_import_err:  # never let backup wiring kill startup
     _turso_sync = None
     print(f"[TURSO] module unavailable: {_turso_import_err}")
 
+# Supabase Storage cloud backups (second, independent data-safety copy).
+try:
+    import supabase_sync as _supabase_sync
+except Exception as _supabase_import_err:
+    _supabase_sync = None
+    print(f"[SUPABASE] module unavailable: {_supabase_import_err}")
+
 # ── Telegram ID config (from .env / panel, with safe fallbacks) ────────────
 def _env_ids(*names, default=()):
     """Parse comma/space separated Telegram IDs from the first env var set."""
@@ -2876,7 +2883,6 @@ async def camp_page_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
 async def camp_yes_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     user = query.from_user
-    await query.answer()
     selected = context.user_data.get(f"camp_selected_{user.id}")
     if not selected:
         # If session belongs to someone else it simply won't exist under this user's key
@@ -2903,25 +2909,30 @@ async def camp_yes_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     end_ts = start_ts + CAMP_DURATION_SECONDS
     schedule = _camp_generate_schedule(start_ts)
 
-    conn = sqlite3.connect("ZNX.db")
-    cursor = conn.cursor()
-    cursor.execute(
-        """UPDATE users
-           SET camp_pokemon_id = ?, camp_start_time = ?, camp_end_time = ?,
-               camp_gift_schedule = ?, camp_gifts_given = 0, last_gift_time = 0,
-               camp_cooldown_notified = 0
-           WHERE user_id = ?""",
-        (pkmn_id, start_ts, end_ts, json.dumps(schedule), user.id),
+    # Keep USER_CACHE in sync — the background gift loop reads this profile
+    # through get_user(), so writing the users row directly would leave the
+    # cached copy at camp_pokemon_id=0 and no gifts would ever be delivered.
+    update_user(
+        user.id,
+        camp_pokemon_id=pkmn_id,
+        camp_start_time=start_ts,
+        camp_end_time=end_ts,
+        camp_gift_schedule=json.dumps(schedule),
+        camp_gifts_given=0,
+        last_gift_time=0,
+        camp_cooldown_end=0,
+        camp_cooldown_notified=0,
     )
-    cursor.execute(
+    conn = get_db("ZNX.db")
+    conn.execute(
         "UPDATE user_pokemon SET in_camp = 1, camp_start_time = ?, camp_end_time = ?, pokemon_bond = COALESCE(pokemon_bond, 0) WHERE id = ? AND user_id = ?",
         (start_ts, end_ts, pkmn_id, user.id),
     )
     conn.commit()
-    conn.close()
 
     # Camp Pokémon cannot remain inside battle squads — pull it out of every squad now.
     remove_pokemon_from_all_squads(user.id, pkmn_id)
+    await query.answer("Camp started!")
 
     await context.bot.send_photo(
         chat_id=user.id,
@@ -2952,19 +2963,20 @@ async def leavecamp(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     p_row = _camp_get_pokemon_row(data["camp_pokemon_id"], user.id)
     pokemon_name = p_row[3] if p_row else "your Pokémon"
 
-    conn = sqlite3.connect("ZNX.db")
-    cursor = conn.cursor()
-    cursor.execute("UPDATE user_pokemon SET in_camp = 0, camp_start_time = 0, camp_end_time = 0 WHERE id = ? AND user_id = ?", (data["camp_pokemon_id"], user.id))
-    cursor.execute(
-        """UPDATE users
-           SET camp_pokemon_id = 0, camp_start_time = 0, camp_end_time = 0,
-               camp_gift_schedule = '[]', camp_gifts_given = 0, last_gift_time = 0,
-               camp_cooldown_end = ?, camp_cooldown_notified = 0
-           WHERE user_id = ?""",
-        (_camp_now_ts() + CAMP_COOLDOWN_SECONDS, user.id),
-    )
+    conn = get_db("ZNX.db")
+    conn.execute("UPDATE user_pokemon SET in_camp = 0, camp_start_time = 0, camp_end_time = 0 WHERE id = ? AND user_id = ?", (data["camp_pokemon_id"], user.id))
     conn.commit()
-    conn.close()
+    update_user(
+        user.id,
+        camp_pokemon_id=0,
+        camp_start_time=0,
+        camp_end_time=0,
+        camp_gift_schedule='[]',
+        camp_gifts_given=0,
+        last_gift_time=0,
+        camp_cooldown_end=_camp_now_ts() + CAMP_COOLDOWN_SECONDS,
+        camp_cooldown_notified=0,
+    )
 
     context.user_data.pop(f"camp_selected_{user.id}", None)
     await update.message.reply_text(f"You took {pokemon_name} back from Camp.")
@@ -4913,7 +4925,31 @@ def calculate_display_damage(actual_damage: int, current_hp: int) -> int:
     """Returns displayed damage capped at current HP."""
     return min(actual_damage, current_hp)
 
-def apply_boost(pkmn_id: int, stat_col: str, current_val: int, boosted_stats: list, user_id: int) -> tuple:
+def _iv_cap_for_special_tag(tag: str) -> int:
+    """Natural IV ceiling for a Pokémon variant.
+
+    Normal Pokémon cap at 31; Winter event mons at 45; rare variants at 99.
+    This is what /boost validates against, so high-IV event Pokémon (e.g. a
+    Lv.130 Winter mon with 41-45 IVs) are no longer falsely "maxed out".
+    """
+    tag = (tag or "").upper()
+    if tag == "WINTER":
+        return WINTER_IV_MAX
+    if tag in RARITY_BOOST:
+        return 99
+    return 31
+
+
+def _get_pokemon_iv_cap(pkmn_id: int, user_id: int) -> int:
+    conn = get_db("ZNX.db")
+    row = conn.execute(
+        "SELECT COALESCE(special_tag,'') FROM user_pokemon WHERE id=? AND user_id=?",
+        (pkmn_id, user_id),
+    ).fetchone()
+    return _iv_cap_for_special_tag(row[0] if row else "")
+
+
+def apply_boost(pkmn_id: int, stat_col: str, current_val: int, boosted_stats: list, user_id: int, iv_cap: int = 31) -> tuple:
     """
     Applies a +1 IV boost to a stat. Returns (new_val, new_boosted_stats, success, error_msg).
     stat_col is the DB column name e.g. 'iv_hp'.
@@ -4921,8 +4957,8 @@ def apply_boost(pkmn_id: int, stat_col: str, current_val: int, boosted_stats: li
     stat_key = stat_col.replace("iv_", "")
     if stat_key in boosted_stats:
         return current_val, boosted_stats, False, "This stat has already been boosted."
-    if current_val >= 31:
-        return current_val, boosted_stats, False, "IV is already at maximum (31)."
+    if current_val >= iv_cap:
+        return current_val, boosted_stats, False, f"IV is already at maximum ({iv_cap})."
     new_val = current_val + 1
     new_boosted = boosted_stats + [stat_key]
     conn = get_db("ZNX.db")
@@ -4992,7 +5028,7 @@ def _iv_col_to_key(col: str) -> str:
 def _ev_col_to_key(col: str) -> str:
     return col.replace("ev_", "")
 
-def _build_boost_ui(pk_name: str, ivs: dict, boost_count: int, boosted_stats: list) -> tuple:
+def _build_boost_ui(pk_name: str, ivs: dict, boost_count: int, boosted_stats: list, iv_cap: int = 31) -> tuple:
     """Builds the boost UI text and keyboard. Returns (text, keyboard)."""
     text = (
         f"{pk_name}'s IVs:\n\n"
@@ -5019,7 +5055,7 @@ def _build_boost_ui(pk_name: str, ivs: dict, boost_count: int, boosted_stats: li
         key = _iv_col_to_key(col)
         if key in boosted_stats:
             continue
-        if ivs.get(col, 0) >= 31:
+        if ivs.get(col, 0) >= iv_cap:
             continue
         stat_buttons_row1.append(InlineKeyboardButton(label, callback_data=f"boost_stat:{col}"))
 
@@ -5027,7 +5063,7 @@ def _build_boost_ui(pk_name: str, ivs: dict, boost_count: int, boosted_stats: li
         key = _iv_col_to_key(col)
         if key in boosted_stats:
             continue
-        if ivs.get(col, 0) >= 31:
+        if ivs.get(col, 0) >= iv_cap:
             continue
         stat_buttons_row2.append(InlineKeyboardButton(label, callback_data=f"boost_stat:{col}"))
 
@@ -5186,9 +5222,10 @@ async def _execute_boost(query_or_msg, context, user_id: int, pkmn_db_id: int) -
         return
 
     _, pk_name, _, ivs, evs, boosted_stats = data
+    iv_cap = _get_pokemon_iv_cap(pkmn_db_id, user_id)
 
     all_done = all(
-        (_iv_col_to_key(col) in boosted_stats or ivs.get(col, 0) >= 31)
+        (_iv_col_to_key(col) in boosted_stats or ivs.get(col, 0) >= iv_cap)
         for col, _ in [("iv_hp", "HP"), ("iv_atk", "Atk"), ("iv_def", "Def"),
                        ("iv_spa", "SpA"), ("iv_spd", "SpD"), ("iv_spe", "Spe")]
     )
@@ -5196,7 +5233,7 @@ async def _execute_boost(query_or_msg, context, user_id: int, pkmn_db_id: int) -
         await send_text(f"❌ All of {pk_name}'s IVs are already maxed or boosted.")
         return
 
-    text, keyboard = _build_boost_ui(pk_name, ivs, boost_count, boosted_stats)
+    text, keyboard = _build_boost_ui(pk_name, ivs, boost_count, boosted_stats, iv_cap)
     context.user_data[f"boost_pkmn_{user_id}"] = pkmn_db_id
     await send_text(text, reply_markup=InlineKeyboardMarkup(keyboard) if keyboard else None)
 
@@ -5716,17 +5753,18 @@ async def boost_stat_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     _, pk_name, _, ivs, evs, boosted_stats = data
     stat_key = _iv_col_to_key(stat_col)
+    iv_cap = _get_pokemon_iv_cap(pkmn_id, user.id)
 
     # Security checks
     if stat_key in boosted_stats:
         await query.answer("❌ This stat has already been boosted.", show_alert=True)
         return
-    if ivs.get(stat_col, 0) >= 31:
-        await query.answer("❌ This stat's IV is already at maximum (31).", show_alert=True)
+    if ivs.get(stat_col, 0) >= iv_cap:
+        await query.answer(f"❌ This stat's IV is already at maximum ({iv_cap}).", show_alert=True)
         return
 
     current_val = ivs.get(stat_col, 0)
-    new_val, new_boosted, success, err_msg = apply_boost(pkmn_id, stat_col, current_val, boosted_stats, user.id)
+    new_val, new_boosted, success, err_msg = apply_boost(pkmn_id, stat_col, current_val, boosted_stats, user.id, iv_cap)
 
     if not success:
         await query.answer(f"❌ {err_msg}", show_alert=True)
@@ -5743,7 +5781,7 @@ async def boost_stat_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     # Build updated UI
     all_done = all(
-        (_iv_col_to_key(col) in new_boosted_stats or new_ivs.get(col, 0) >= 31)
+        (_iv_col_to_key(col) in new_boosted_stats or new_ivs.get(col, 0) >= iv_cap)
         for col, _ in [("iv_hp", "HP"), ("iv_atk", "Atk"), ("iv_def", "Def"),
                        ("iv_spa", "SpA"), ("iv_spd", "SpD"), ("iv_spe", "Spe")]
     )
@@ -5771,7 +5809,7 @@ async def boost_stat_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
         await query.edit_message_text(done_text)
         context.user_data.pop(f"boost_pkmn_{user.id}", None)
     else:
-        text, keyboard = _build_boost_ui(pk_name, new_ivs, new_boost_count, new_boosted_stats)
+        text, keyboard = _build_boost_ui(pk_name, new_ivs, new_boost_count, new_boosted_stats, iv_cap)
         header = f"✅ {stat_label} IV boosted: {current_val} → {new_val}!\n\n"
         try:
             await query.edit_message_text(
@@ -7279,7 +7317,13 @@ async def sell_item(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("❌ This item can't be sold.")
         return
         
-    earn = (ITEM_PRICES[item_name] // 2) * quantity
+    # Sell-back is intentionally much lower than buy price: roughly 1/3 for
+    # normal items, and only 15% for Master Balls (≈45k on a 300k ball).
+    if item_name in ("master", "master_ball"):
+        unit_price = int(ITEM_PRICES[item_name] * 0.15)
+    else:
+        unit_price = ITEM_PRICES[item_name] // 3
+    earn = unit_price * quantity
     db_col = ITEM_DB_COLS[item_name]
     ui_name = ITEM_UI_NAMES[item_name]
     
@@ -16836,7 +16880,22 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• /givetm — gift a TM to another trainer\n"
         "• /mines <bet> <bombs> [rr|gc] — Mines gambling (50–10,000; 8–20 bombs)\n"
         "• /clan — Clans & guilds\n"
-        "• /tournament — Grand Championship\n\n"
+        "• /tournament — Grand Championship\n"
+        "• /tourrules — admin: team limits (legendary/ancient/rarity/dual-type/duplicates)\n\n"
+        "✨ <b>RARE VARIANTS — VIEW COMMANDS</b>\n"
+        "• /viewpinks · /viewcrystals · /viewlunars\n"
+        "• /viewgalactic · /viewro · /viewtidal\n"
+        "• /viewalmian · /viewvampiric · /vieweggs\n"
+        "• /viewmonsoon · /viewmist · /viewthunder · /viewrain\n"
+        "• /ancient — Ancient Pokémon codex (20 forms)\n"
+        "• /stones — Mega + rare-form stone guide\n"
+        "• /lunarize — transform a Pokémon with a Lunar Stone\n"
+        "• /shinyorb — Prism Orb → shiny\n\n"
+        "📦 <b>CRATES, EGGS, TMS &amp; TUTORS</b>\n"
+        "• /crates · /unbox — PokéCrates\n"
+        "• /eggs · /hatch · /egg_commands — eggs &amp; incubator\n"
+        "• /tmlist — full TM list · /givetm — gift a TM\n"
+        "• /tutorlist · /tutor01 … /tutor42 — tutor moves\n\n"
         "🛠 <b>SYSTEM &amp; ADMIN</b>\n"
         "• /gymrefresh · /refreshgyms — reset gyms in the current region\n"
         "• /chapterrefresh · /refreshchapters — reset chapter progress\n"
@@ -18339,10 +18398,15 @@ async def shutdown_flush_hook(application: Application) -> None:
         await flush_user_cache_on_shutdown()
     except Exception as e:
         logger.error(f"[USER CACHE] shutdown_flush_hook failed: {e}")
-    # Final Turso push so a redeploy/restart never loses writes.
+    # Final Turso + Supabase push so a redeploy/restart never loses writes.
     if _turso_sync is not None:
         try:
             _turso_sync.push_all_safe()
+        except Exception:
+            pass
+    if _supabase_sync is not None:
+        try:
+            _supabase_sync.push_all_safe()
         except Exception:
             pass
 
@@ -21320,9 +21384,9 @@ def _chapter_stage_rewards(user_id: int, chapter: int, stage: int) -> list[str]:
 
 
 def _chapter_boss_chest(user_id: int, chapter: int) -> str:
-    """BOSS chest. First clear = one TM + simple items. The guardian chapter
-    also awards exactly 1 Master Ball. No mega stones, orbs, Ancient Balls,
-    tutor moves or extra TMs are ever granted here."""
+    """BOSS chest. First clear = one TM + simple items. Only milestones
+    (chapters 10/20/30/40/50) award exactly 1 Master Ball. No mega stones,
+    orbs, Ancient Balls, tutor moves or extra TMs are ever granted here."""
     first = _is_first_reward("chapter_boss", user_id, chapter, 0)
     rupees = 7500 + chapter * 1500
     if not first:
@@ -21331,7 +21395,8 @@ def _chapter_boss_chest(user_id: int, chapter: int) -> str:
         return (f"\U0001f381 <b><u>BOSS CHEST (repeat)</u></b>\n"
                 f"\U0001f4b0 {rupees:,} RoRupees\n"
                 "<i>Repeat clears no longer grant main rewards.</i>")
-    is_guardian_chapter = _guardian_for_chapter(chapter) is not None
+    # Master Ball only on every 10th chapter milestone (10, 20, 30, 40, 50).
+    gives_master_ball = chapter in (10, 20, 30, 40, 50)
     tm_pick = random.choice(sorted(TM_DATA.keys()))
     deltas = {
         "rorupee": rupees,
@@ -21339,12 +21404,12 @@ def _chapter_boss_chest(user_id: int, chapter: int) -> str:
         "berry": 10,
         "boost": 10,
     }
-    if is_guardian_chapter:
+    if gives_master_ball:
         deltas["master_ball"] = 1
     increment_user(user_id, **deltas)
     _grant_tm(user_id, tm_pick, 1)
     tm_line = f"TM{tm_pick} {TM_DATA[tm_pick]['move'].replace('-', ' ').title()}"
-    extra = "\n\U0001f5f3\ufe0f 1 Master Ball" if is_guardian_chapter else ""
+    extra = "\n\U0001f5f3\ufe0f 1 Master Ball" if gives_master_ball else ""
     return (
         f"\U0001f381 <b><u>\U0001f3c6 BOSS CHEST OPENED! \U0001f3c6</u></b>\n"
         f"\U0001f4b0 {rupees:,} RoRupees\n"
@@ -21436,7 +21501,7 @@ def _chapter_home_text(user_id: int) -> str:
         f"Current: <b>Chapter {ch}</b> · Stage <b>{stage}/{max_stage}</b>",
         "\n<i>Tap a chapter to view its 10 stages.</i>",
         "\U0001f4e6 First clear: full loot (rupees, balls, TMs, Aura Shards). Repeats pay half.",
-        "\U0001f381 The stage-10 BOSS chest drops big: rupees, 3 TMs, Master Ball, candies!",
+        "\U0001f381 Stage-10 BOSS chest: rupees, 1 TM, candies. Master Ball on chapters 10/20/30/40/50!",
     ]
     if gid and gid <= len(GUARDIANS):
         g = GUARDIAN_BY_ID[gid]
@@ -23390,29 +23455,51 @@ _AP_ITEM_CATALOG = [
 ]
 
 
+def _tour_rules_keyboard(tid: int) -> InlineKeyboardMarkup:
+    rules = _tour_rules(tid)
+    rows: list[list[InlineKeyboardButton]] = []
+
+    def _limit_btn(key: str, label: str, n: int, cur: int) -> InlineKeyboardButton:
+        mark = "✅ " if int(cur) == n else ""
+        txt = "Off" if n == 0 else ("All" if n >= 6 else f"Max {n}")
+        return InlineKeyboardButton(f"{mark}{label}: {txt}",
+                                    callback_data=f"ap_tp_rule_set:{key}:{n}")
+
+    for key, label in (("restricted", "Legendary/Mythical"),
+                       ("ancient", "Ancient"),
+                       ("rarity", "Rarity"),
+                       ("winter", "Winter/Event"),
+                       ("dualtype", "Dual-Type")):
+        cur = int(rules.get(key, 0))
+        rows.append([InlineKeyboardButton(f"— {label} —", callback_data="ap_tp_noop")])
+        rows.append([_limit_btn(key, label, n, cur) for n in (0, 1, 2, 6)])
+
+    dup_species = int(rules.get("dupspecies", 0))
+    dup_variant = int(rules.get("dupvariant", 0))
+    rows.append([InlineKeyboardButton(
+        ("✅ " if dup_species == 1 else "⬜ ") + "No Duplicate Species",
+        callback_data="ap_tp_rule_set:dupspecies:1")])
+    rows.append([InlineKeyboardButton(
+        ("✅ " if dup_species == 1 else "⬜ ") + "Allow Duplicate Species",
+        callback_data="ap_tp_rule_set:dupspecies:0")])
+    rows.append([InlineKeyboardButton(
+        ("✅ " if dup_variant == 1 else "⬜ ") + "No Duplicate Species+Rarity",
+        callback_data="ap_tp_rule_set:dupvariant:1")])
+    rows.append([InlineKeyboardButton(
+        ("✅ " if dup_variant == 1 else "⬜ ") + "Allow Duplicate Variants",
+        callback_data="ap_tp_rule_set:dupvariant:0")])
+    rows.append([InlineKeyboardButton("🗑 Clear All Team Rules", callback_data="ap_tp_rules_clear")])
+    rows.append([_ap_back_btn("ap_tourney")])
+    return InlineKeyboardMarkup(rows)
+
+
 async def _ap_render_tour_rules(query, tid: int) -> None:
     """Render the tournament team-rules / duplicate-restriction panel."""
-    rules = _tour_rules(tid)
-    dup_species = rules.get("dupspecies", 0)
-    dup_variant = rules.get("dupvariant", 0)
-    kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton(
-            ("✅ " if dup_species == 1 else "⬜ ") + "No Duplicate Species",
-            callback_data="ap_tp_rule_set:dupspecies:1")],
-        [InlineKeyboardButton(
-            ("✅ " if dup_species == 1 else "⬜ ") + "Allow Duplicate Species",
-            callback_data="ap_tp_rule_set:dupspecies:0")],
-        [InlineKeyboardButton(
-            ("✅ " if dup_variant == 1 else "⬜ ") + "No Duplicate Species+Rarity",
-            callback_data="ap_tp_rule_set:dupvariant:1")],
-        [InlineKeyboardButton(
-            ("✅ " if dup_variant == 1 else "⬜ ") + "Allow Duplicate Variants",
-            callback_data="ap_tp_rule_set:dupvariant:0")],
-        [InlineKeyboardButton("🗑 Clear All Team Rules", callback_data="ap_tp_rules_clear")],
-        _ap_back_btn("ap_tourney"),
-    ])
+    kb = _tour_rules_keyboard(tid)
     await query.edit_message_text(
-        f"{_tour_rules_text(tid)}\n\n<i>Duplicate rules are enforced when players join.</i>",
+        f"{_tour_rules_text(tid)}\n\n"
+        "<i>Team limits are enforced when players join. Off = category not allowed; "
+        "All = up to 6.</i>",
         parse_mode="HTML", reply_markup=kb)
 
 
@@ -24387,29 +24474,17 @@ async def ap_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await query.answer("No open tournament.", show_alert=True)
             return
         tid = int(row[0])
-        rules = _tour_rules(tid)
-        dup_species = rules.get("dupspecies", 0)
-        dup_variant = rules.get("dupvariant", 0)
         text_rules = _tour_rules_text(tid)
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton(
-                ("✅ " if dup_species == 1 else "⬜ ") + "No Duplicate Species",
-                callback_data="ap_tp_rule_set:dupspecies:1")],
-            [InlineKeyboardButton(
-                ("✅ " if dup_species == 1 else "⬜ ") + "Allow Duplicate Species",
-                callback_data="ap_tp_rule_set:dupspecies:0")],
-            [InlineKeyboardButton(
-                ("✅ " if dup_variant == 1 else "⬜ ") + "No Duplicate Species+Rarity",
-                callback_data="ap_tp_rule_set:dupvariant:1")],
-            [InlineKeyboardButton(
-                ("✅ " if dup_variant == 1 else "⬜ ") + "Allow Duplicate Variants",
-                callback_data="ap_tp_rule_set:dupvariant:0")],
-            [InlineKeyboardButton("🗑 Clear All Team Rules", callback_data="ap_tp_rules_clear")],
-            _ap_back_btn("ap_tourney"),
-        ])
+        kb = _tour_rules_keyboard(tid)
         await query.edit_message_text(
-            f"{text_rules}\n\n<i>Duplicate rules are enforced when players join.</i>",
+            f"{text_rules}\n\n"
+            "<i>Team limits are enforced when players join. Off = category not allowed; "
+            "All = up to 6.</i>",
             parse_mode="HTML", reply_markup=kb)
+        return
+
+    if data == "ap_tp_noop":
+        await query.answer()
         return
 
     if data.startswith("ap_tp_rule_set:"):
@@ -42064,7 +42139,8 @@ def _eg_power_text(user_id: int, trainer_name: str = "") -> str:
 # ── VIP Pass / World Bank / TM gifting ───────────────────────────────────────
 def _vip_config() -> dict:
     return {
-        "price": max(0, int(_eg_meta_get("vip_price", str(_price(100000))) or _price(100000))),
+        # Default is free (0). Admins can set any price/requirement with /setvip.
+        "price": max(0, int(_eg_meta_get("vip_price", "0") or 0)),
         "days": max(1, int(_eg_meta_get("vip_days", "30") or 30)),
         "min_level": max(1, int(_eg_meta_get("vip_min_level", "50") or 50)),
     }
@@ -42095,12 +42171,13 @@ def _vip_text(user_id: int) -> str:
     exp = int(p.get("vip_expires") or 0)
     active = exp > int(time.time())
     left = _fmt_duration(max(0, exp - int(time.time()))) if active else "inactive"
+    price_text = "Free" if cfg["price"] <= 0 else f"{cfg['price']:,} RoRupees"
     return (
         "🌟 <b><u>VIP PASS</u></b>\n\n"
         f"Status: <b>{'ACTIVE' if active else 'NOT ACTIVE'}</b>\n"
         f"Expires: <b>{left}</b>\n\n"
         "<b>Requirements</b>\n"
-        f"• Price: <b>{cfg['price']:,}</b> RoRupees\n"
+        f"• Price: <b>{price_text}</b>\n"
         f"• Duration: <b>{cfg['days']}</b> days\n"
         f"• Highest Pokémon: <b>Lv.{cfg['min_level']}+</b>\n\n"
         "<b>VIP benefits</b>\n"
@@ -42129,8 +42206,17 @@ async def vip_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def vip_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     q = update.callback_query
     parts = q.data.split(":")
-    action = parts[1] if len(parts) > 1 else ""
-    uid = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else q.from_user.id
+    # Supports both legacy "vipbuy:<uid>" / "vipdaily:<uid>" and
+    # "vip:buy:<uid>" / "vip:daily:<uid>" callback formats.
+    if parts[0] == "vipbuy":
+        action = "buy"
+        uid = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else q.from_user.id
+    elif parts[0] == "vipdaily":
+        action = "daily"
+        uid = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else q.from_user.id
+    else:
+        action = parts[1] if len(parts) > 1 else ""
+        uid = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else q.from_user.id
     if not await validate_owner(q, uid):
         return
     if action == "buy":
@@ -44447,8 +44533,8 @@ def _tour_set(tid: int, **fields) -> None:
     conn.commit()
 
 
-_TOUR_RULE_KEYS = ("restricted", "ancient", "winter", "rarity", "shiny",
-                   "dupspecies", "dupvariant")
+_TOUR_RULE_KEYS = ("restricted", "legendary", "ancient", "winter", "rarity",
+                   "shiny", "dualtype", "dupspecies", "dupvariant")
 
 
 def _tour_rules(tid: int) -> dict:
@@ -44479,11 +44565,17 @@ def _tour_rules_text(tid: int) -> str:
     rules = _tour_rules(tid)
     if not rules:
         return "📜 <b>Tournament Rules</b>\nNo team limits set."
-    labels = {"restricted": "Legendary/Mythical", "ancient": "Ancient",
-              "winter": "Winter/Event", "rarity": "Rarity-tagged", "shiny": "Shiny",
+    labels = {"restricted": "Legendary/Mythical", "legendary": "Legendary/Mythical",
+              "ancient": "Ancient", "winter": "Winter/Event", "rarity": "Rarity-tagged",
+              "shiny": "Shiny", "dualtype": "Dual-Type",
               "dupspecies": "Max copies of any species", "dupvariant": "Max copies of any species+rarity variant"}
-    return "📜 <b>Tournament Rules</b>\n" + "\n".join(
-        f"• {labels[k]}: max <b>{v}</b>" for k, v in rules.items())
+    lines = []
+    for k, v in rules.items():
+        if k in ("dupspecies", "dupvariant"):
+            lines.append(f"• {labels[k]}: max <b>{v}</b>")
+        else:
+            lines.append(f"• {labels[k]}: {'🚫 disallowed' if v <= 0 else f'max <b>{v}</b>'}")
+    return "📜 <b>Tournament Rules</b>\n" + "\n".join(lines)
 
 
 async def _tour_validate_rules(tid: int, ids: list[int]) -> tuple[bool, str]:
@@ -44500,16 +44592,28 @@ async def _tour_validate_rules(tid: int, ids: list[int]) -> tuple[bool, str]:
         for db_id in pids:
             try:
                 row = sqlite3.connect("ZNX.db").execute(
-                    "SELECT pokemon_name,COALESCE(special_tag,''),COALESCE(shiny,0) "
+                    "SELECT pokemon_id,pokemon_name,COALESCE(special_tag,''),COALESCE(shiny,0),"
+                    "COALESCE(custom_type1,''),COALESCE(custom_type2,'') "
                     "FROM user_pokemon WHERE id=? AND user_id=?", (int(db_id), int(uid))).fetchone()
             except Exception:
                 row = None
             if not row:
                 continue
-            _name, tag, shiny = row
+            _api_id, _name, tag, shiny, _ct1, _ct2 = row
             tag_u = str(tag or "").upper()
             if await _nc_is_restricted_by_db(int(db_id)):
                 counts["restricted"] += 1
+                counts["legendary"] += 1
+            # Dual typing: custom override wins; otherwise use species types.
+            try:
+                if str(_ct1 or "").strip():
+                    _ptypes = [x for x in (str(_ct1).strip(), str(_ct2 or "").strip()) if x]
+                else:
+                    _ptypes = _cached_species_types(str(_api_id)) or []
+            except Exception:
+                _ptypes = []
+            if len([t for t in _ptypes if t]) > 1:
+                counts["dualtype"] += 1
             if "ANCIENT" in tag_u:
                 counts["ancient"] += 1
             if "WINTER" in tag_u or "EVENT" in tag_u:
@@ -45630,15 +45734,16 @@ async def tourrules_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if args[0].lower() != "set" or len(args) < 3:
         await update.message.reply_text(
             "Usage:\n<code>/tourrules</code> — show\n"
-            "<code>/tourrules set legendary 0</code>\n"
-            "<code>/tourrules set ancient 2</code>\n"
+            "<code>/tourrules set legendary 0</code>  (0 = not allowed, 6 = allowed)\n"
+            "<code>/tourrules set ancient 0</code>\n"
             "<code>/tourrules set winter 0</code>\n"
             "<code>/tourrules set rarity 0</code>\n"
+            "<code>/tourrules set dualtype 0</code>  (no dual-type Pokémon)\n"
             "<code>/tourrules set shiny 1</code>\n"
             "<code>/tourrules set dupspecies 1</code>  (no duplicate species)\n"
             "<code>/tourrules set dupvariant 1</code>  (no duplicate species+rarity)\n"
             "<code>/tourrules reset</code>\n\n"
-            "Keys: restricted (legendary/mythical), ancient, winter/event, rarity, shiny, "
+            "Keys: restricted/legendary, ancient, winter/event, rarity, shiny, dualtype, "
             "dupspecies, dupvariant. Values are the maximum allowed copies.",
             parse_mode="HTML")
         return
@@ -46638,12 +46743,13 @@ def _bank_text(uid: int) -> str:
     rupees, crystals, level, last = _bank_row(uid)
     capr, capc = _bank_caps(level)
     ready = int(time.time()) - int(last) >= 86400
-    interest = int(rupees * 0.039) + int(crystals * 0.039)
+    # Rupee-only interest; banked crystals deliberately earn nothing.
+    interest = int(rupees * 0.018)
     return (f"🏦 <b><u>POKÉRO BANK</u></b>\n\n"
             f"💶 Banked RoRupees: <b>{rupees:,}</b> / {capr:,}\n"
             f"💠 Banked Crystals: <b>{crystals:,}</b> / {capc:,}\n"
-            f"📈 Interest rate: <b>3.9%</b> per 24h\n"
-            f"🎁 Claimable interest: <b>{interest:,}</b> {'✅ ready' if ready else '⏳ not ready'}\n"
+            f"📈 Interest rate: <b>1.8%</b> per 24h (RoRupees only)\n"
+            f"🎁 Claimable interest: <b>{interest:,} 💶</b> {'✅ ready' if ready else '⏳ not ready'}\n"
             f"⬆️ Vault level: <b>{level}</b> (upgrade cost {200000*level:,} 💶)\n\n"
             "Commands:\n<code>/bank deposit rupees 10000</code>\n<code>/bank withdraw crystals 500</code>\n"
             "<code>/bank claim</code> · <code>/bank upgrade</code>")
@@ -46713,12 +46819,11 @@ async def bank_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if int(time.time()) - int(last) < 86400:
             await update.message.reply_text("⏳ Interest is available once every 24 hours.")
             return
-        intr = int(rupees * 0.039)
-        intc = int(crystals * 0.039)
-        conn.execute("UPDATE eg_bank SET rupees=MIN(?,rupees+?), crystals=MIN(?,crystals+?), last_interest=? WHERE user_id=?",
-                     (capr, intr, capc, intc, int(time.time()), user.id))
+        intr = int(rupees * 0.018)
+        conn.execute("UPDATE eg_bank SET rupees=MIN(?,rupees+?), last_interest=? WHERE user_id=?",
+                     (capr, intr, int(time.time()), user.id))
         conn.commit()
-        await update.message.reply_text(f"🎁 Claimed <b>{intr:,} 💶</b> and <b>{intc:,} 💠</b> interest!\n\n" + _bank_text(user.id), parse_mode="HTML")
+        await update.message.reply_text(f"🎁 Claimed <b>{intr:,} 💶</b> interest!\n\n" + _bank_text(user.id), parse_mode="HTML")
         return
     if sub == "upgrade":
         if level >= 10:
@@ -48016,7 +48121,16 @@ async def quiz_start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await update.message.reply_text("❌ Admin only command.")
         return ConversationHandler.END
     _quiz_init()
-    context.user_data["admin_quiz"] = {"chat_id": update.effective_chat.id, "options": []}
+    origin = update.effective_chat
+    # Started in a DM? Post to the official main group instead of the admin's
+    # private chat, and DM every allowed player (see quiz_receive_allowed).
+    primary_chat = PokeRo_GROUP_ID if origin.type == "private" else origin.id
+    context.user_data["admin_quiz"] = {
+        "chat_id": primary_chat,
+        "origin_chat_id": origin.id,
+        "origin_is_private": origin.type == "private",
+        "options": [],
+    }
     await update.message.reply_text(
         "📝 <b>New Quiz Poll</b>\n\nWhat is your question?\n"
         "Send anything, or /cancel to stop.", parse_mode="HTML")
@@ -48133,16 +48247,36 @@ async def quiz_receive_allowed(update: Update, context: ContextTypes.DEFAULT_TYP
     qid = int(cur.lastrowid)
     context.user_data.pop("admin_quiz", None)
     q = _quiz_get(qid)
-    try:
-        await _quiz_send_poll(context.bot, int(q["chat_id"]), q)
-    except Exception as e:
-        logger.error(f"[QUIZ] send failed: {e}")
+
+    # Delivery targets: primary chat (main group when started from DM), the
+    # original chat if it was a group, and a DM to every specifically allowed
+    # player. This makes the same poll answerable from the GC and from DMs.
+    targets: list[int] = []
+    primary = int(q["chat_id"])
+    targets.append(primary)
+    origin = int(draft.get("origin_chat_id") or primary)
+    if not draft.get("origin_is_private") and origin not in targets:
+        targets.append(origin)
+    for uid in (q.get("allowed_ids") or []):
+        uid = int(uid)
+        if uid not in targets:
+            targets.append(uid)
+
+    sent_any = False
+    for dest in targets:
+        try:
+            await _quiz_send_poll(context.bot, dest, q)
+            sent_any = True
+        except Exception as e:
+            logger.error(f"[QUIZ] send to {dest} failed: {e}")
+    if not sent_any:
         conn.execute("UPDATE admin_quizzes SET status='ended' WHERE id=?", (qid,))
         conn.commit()
-        await update.message.reply_text("❌ Could not send the poll in this chat.")
+        await update.message.reply_text("❌ Could not send the poll to any chat.")
         return ConversationHandler.END
     await update.message.reply_text(
-        "✅ Quiz poll posted!\nPlayers get one attempt. First correct answer wins.")
+        f"✅ Quiz poll posted to {len(targets)} chat(s)!\n"
+        "Players get one attempt. First correct answer wins.")
     return ConversationHandler.END
 
 
@@ -48441,6 +48575,11 @@ def main() -> None:
             _turso_sync.sync_on_startup()
         except Exception as e:
             print(f"[TURSO] startup sync error: {e}")
+    if _supabase_sync is not None:
+        try:
+            _supabase_sync.sync_on_startup()
+        except Exception as e:
+            print(f"[SUPABASE] startup sync error: {e}")
     init_db()
     _run_production_cleanup()
     # Load the persistent PokéAPI cache from disk into memory. Must happen
@@ -48994,6 +49133,13 @@ def main() -> None:
             _turso_sync.start_background_sync()
         except Exception as e:
             print(f"[TURSO] background sync not started: {e}")
+
+    # Periodic local → Supabase Storage backups while the bot is running.
+    if _supabase_sync is not None:
+        try:
+            _supabase_sync.start_background_sync()
+        except Exception as e:
+            print(f"[SUPABASE] background sync not started: {e}")
 
     logger.info("Bot is starting...")
     application.run_polling(allowed_updates=Update.ALL_TYPES)
