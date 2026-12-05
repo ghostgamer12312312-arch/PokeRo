@@ -42200,9 +42200,19 @@ def _eg_power_text(user_id: int, trainer_name: str = "") -> str:
 
 # ── VIP Pass / World Bank / TM gifting ───────────────────────────────────────
 def _vip_config() -> dict:
+    # Until an admin explicitly sets a price, VIP is GRANT-ONLY (admins use
+    # /setvip grant <user_id> [days]). Setting /setvip price <n> unlocks
+    # self-purchase; /setvip price 0 makes it free but still requires the
+    # configured level + duration.
+    _raw = _eg_meta_get("vip_price", "__unset__")
+    _grant_only = (_raw is None) or (str(_raw).strip() in ("", "__unset__"))
+    try:
+        _price = max(0, int(str(_raw).strip()))
+    except (TypeError, ValueError):
+        _price = 0
     return {
-        # Default is free (0). Admins can set any price/requirement with /setvip.
-        "price": max(0, int(_eg_meta_get("vip_price", "0") or 0)),
+        "price": _price,
+        "grant_only": _grant_only,
         "days": max(1, int(_eg_meta_get("vip_days", "30") or 30)),
         "min_level": max(1, int(_eg_meta_get("vip_min_level", "50") or 50)),
     }
@@ -42213,6 +42223,11 @@ def _vip_buy(user_id: int) -> tuple[bool, str]:
     p = get_user(user_id) or {}
     if not p:
         return False, "Register first with /start."
+    if cfg.get("grant_only"):
+        return False, (
+            "🔒 VIP Pass is currently admin-grant only.\n"
+            "Ask an admin to grant it, or an admin can enable self-purchase "
+            "with /setvip price <amount>.")
     conn = _eg_db()
     lvl = conn.execute("SELECT COALESCE(MAX(level),1) FROM user_pokemon WHERE user_id=?",
                        (user_id,)).fetchone()[0] or 1
@@ -42233,7 +42248,10 @@ def _vip_text(user_id: int) -> str:
     exp = int(p.get("vip_expires") or 0)
     active = exp > int(time.time())
     left = _fmt_duration(max(0, exp - int(time.time()))) if active else "inactive"
-    price_text = "Free" if cfg["price"] <= 0 else f"{cfg['price']:,} RoRupees"
+    if cfg.get("grant_only"):
+        price_text = "Admin grant only"
+    else:
+        price_text = "Free" if cfg["price"] <= 0 else f"{cfg['price']:,} RoRupees"
     return (
         "🌟 <b><u>VIP PASS</u></b>\n\n"
         f"Status: <b>{'ACTIVE' if active else 'NOT ACTIVE'}</b>\n"
@@ -42322,21 +42340,61 @@ async def vipdaily_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.message.reply_text(msg, parse_mode="HTML")
 
 
+def _vip_grant(target_id: int, days: int) -> tuple[bool, str]:
+    p = get_user(target_id)
+    if not p:
+        return False, "That user is not registered."
+    now = int(time.time())
+    base = max(now, int(p.get("vip_expires") or 0))
+    update_user(target_id, vip_expires=base + max(1, days) * 86400)
+    return True, f"✅ Granted {max(1, days)} day(s) of VIP to {target_id}."
+
+
 async def setvip_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _ap_is_admin(update.effective_user.id):
         await update.message.reply_text("❌ Admin only.")
         return
     args = list(context.args)
-    if not args or args[0].lower() in ("show", "view"):
+    key = args[0].lower() if args else "show"
+
+    if key in ("show", "view", "status") or not args:
         cfg = _vip_config()
+        mode = ("🔒 Grant only (self-purchase locked)" if cfg.get("grant_only")
+                else ("Free" if cfg["price"] <= 0 else f"{cfg['price']:,} RoRupees"))
         await update.message.reply_text(
-            f"🌟 <b>VIP Settings</b>\nPrice: <b>{cfg['price']:,}</b>\n"
+            f"🌟 <b>VIP Settings</b>\nPurchase: <b>{mode}</b>\n"
             f"Days: <b>{cfg['days']}</b>\nMin Pokémon level: <b>{cfg['min_level']}</b>\n\n"
-            "Set with: <code>/setvip price 100000</code>, "
-            "<code>/setvip days 30</code>, <code>/setvip level 50</code>",
+            "<b>Admin commands</b>\n"
+            "<code>/setvip grant &lt;user_id&gt; [days]</code>\n"
+            "<code>/setvip revoke &lt;user_id&gt;</code>\n"
+            "<code>/setvip price &lt;amount&gt;</code> — unlock self-purchase\n"
+            "<code>/setvip days &lt;n&gt;</code>\n"
+            "<code>/setvip level &lt;n&gt;</code>",
             parse_mode="HTML")
         return
-    key = args[0].lower()
+
+    if key in ("grant", "give"):
+        if len(args) < 2 or not args[1].lstrip("-").isdigit():
+            await update.message.reply_text("Usage: /setvip grant <user_id> [days]")
+            return
+        target = int(args[1])
+        days = int(args[2]) if len(args) > 2 and args[2].isdigit() else _vip_config()["days"]
+        ok, msg = _vip_grant(target, days)
+        await update.message.reply_text(msg)
+        return
+
+    if key in ("revoke", "remove"):
+        if len(args) < 2 or not args[1].lstrip("-").isdigit():
+            await update.message.reply_text("Usage: /setvip revoke <user_id>")
+            return
+        target = int(args[1])
+        if not get_user(target):
+            await update.message.reply_text("That user is not registered.")
+            return
+        update_user(target, vip_expires=0)
+        await update.message.reply_text(f"✅ VIP revoked for {target}.")
+        return
+
     if len(args) < 2 or not args[1].isdigit():
         await update.message.reply_text("Usage: /setvip price|days|level <number>")
         return
