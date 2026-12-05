@@ -15068,6 +15068,11 @@ ANCIENT_FORMS: list[tuple[str, str]] = [
     ("Mega Metagross", "metagross-mega"),
     ("Mega Salamence", "salamence-mega"),
     ("Mega Lucario", "lucario-mega"),
+    ("Mega Blaziken", "blaziken-mega"),
+    ("Mega Gardevoir", "gardevoir-mega"),
+    ("Mega Aggron", "aggron-mega"),
+    ("Mega Banette", "banette-mega"),
+    ("Mega Absol", "absol-mega"),
 ]
 ANCIENT_SLUGS: list[str] = [slug for _, slug in ANCIENT_FORMS]
 _ANCIENT_SLUG_SET: set[str] = set(ANCIENT_SLUGS)
@@ -15105,6 +15110,8 @@ _ANCIENT_ID_BY_SLUG: dict[str, int] = {
     "charizard-mega-x": 10034, "charizard-mega-y": 10035,
     "garchomp-mega": 10058, "tyranitar-mega": 10049, "metagross-mega": 10076,
     "salamence-mega": 10089, "lucario-mega": 10059,
+    "blaziken-mega": 10050, "gardevoir-mega": 10051, "aggron-mega": 10053,
+    "banette-mega": 10056, "absol-mega": 10057,
 }
 
 
@@ -15128,11 +15135,11 @@ def _ancient_by_query(query: str):
 
 
 async def ancient_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/ancient — codex of all 20 Ancient forms; /ancient <n|name> shows one."""
+    """/ancient — codex of all Ancient forms; /ancient <n|name> shows one."""
     args = context.args or []
     if not args:
         lines = [
-            "⚡ <b><u>Ancient Pokémon — Codex</u></b>\n",
+            f"⚡ <b><u>Ancient Pokémon — Codex ({len(ANCIENT_FORMS)})</u></b>\n",
             "The rarest beings in Ro Pokémon. <b>1 in 20,000</b> spawns on /hunt, "
             "Lv.85–100. They shrug off normal balls — only <b>Master Balls</b> or "
             "<b>Ancient Balls</b> can contain them.\n",
