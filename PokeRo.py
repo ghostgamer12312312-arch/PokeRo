@@ -3029,9 +3029,9 @@ TYPE_CHART = {
 #     Guard (a generic protect-style placeholder — full status-move-specific
 #     Max effects aren't modeled here).
 
-DYNAMAX_TURNS = 5
+DYNAMAX_TURNS = 3
 DYNAMAX_HP_MULTIPLIER = 2.0
-DYNAMAX_STAT_MULTIPLIER = 1.3  # applied to attack/defense/sp_atk/sp_def/speed
+DYNAMAX_STAT_MULTIPLIER = 1.0  # Dynamax only boosts HP; other stats unchanged
 
 # Type → Max Move display name (matches the mainline games)
 MAX_MOVE_BY_TYPE = {
@@ -3232,12 +3232,29 @@ async def _hunt_award_win_drops(user_id: int, trainer_name: str, bot) -> None:
     Uses a lock so two simultaneous wins can never double-count or
     double-award the same roll batch.
     """
+    _stone_names = {
+        "lunar_stone": "Lunar Stone", "rainy_stone": "Rain Stone",
+        "mist_stone": "Mist Stone", "thunder_stone": "Thunderstorm Stone",
+        "tidal_stone": "Tidal Stone", "vampiric_stone": "Vampiric Stone",
+        "almian_stone": "Almian Stone", "galactic_stone": "Galactic Stone",
+    }
     async with HUNT_RARE_LOCK:
         increment_user(user_id, hunt_win_count=1)
         found = []
         for col, label, rate, emoji in HUNT_RARE_DROPS:
             if random.randint(1, rate) == 1:
-                increment_user(user_id, **{col: 1})
+                if col in _stone_names:
+                    conn = sqlite3.connect("ZNX.db")
+                    try:
+                        conn.execute(
+                            "INSERT INTO user_stones (user_id, stone_name, quantity) VALUES (?,?,1) "
+                            "ON CONFLICT(user_id, stone_name) DO UPDATE SET quantity=quantity+1",
+                            (user_id, _stone_names[col]))
+                        conn.commit()
+                    finally:
+                        conn.close()
+                else:
+                    increment_user(user_id, **{col: 1})
                 found.append((col, label, rate, emoji))
     if not found:
         return
@@ -3758,6 +3775,15 @@ def init_db():
         cursor_trainers.execute("ALTER TABLE user_pokemon ADD COLUMN special_tag TEXT DEFAULT ''")
     except sqlite3.OperationalError:
         pass
+    for _dmax_col, _dmax_ddl in (
+        ("is_gmax", "INTEGER DEFAULT 0"),
+        ("dynamax_level", "INTEGER DEFAULT 1"),
+    ):
+        try:
+            cursor_trainers.execute(
+                f"ALTER TABLE user_pokemon ADD COLUMN {_dmax_col} {_dmax_ddl}")
+        except sqlite3.OperationalError:
+            pass
 
     # Per-instance custom image file_id (not species-wide) — overrides artwork in profile views
     try:
@@ -8507,7 +8533,7 @@ def get_pokemon_special_tag(pkmn_db_id: int) -> str:
 # classic Lv.100 cap; winter-event variants cap at 130.
 _RARE_CAP_TAGS = {"PINK", "CRYSTAL", "LUNAR", "GALACTIC", "RO", "TIDAL",
                   "ALMIAN", "VAMPIRIC", "EGG", "MONSOON", "MIST", "THUNDER", "RAIN",
-                  "ANCIENT"}
+                  "ANCIENT", "SHINYANCIENT"}
 
 def level_cap_for_special_tag(tag: str) -> int:
     tag = (tag or "").strip().upper()
@@ -13307,6 +13333,114 @@ async def gmax_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         parse_mode="HTML")
 
 
+def _gmax_species_for_name(name: str) -> str | None:
+    low = (name or "").lower()
+    for orb in _GMAX_ORBS:
+        if orb[:-4].lower() in low:
+            return orb[:-4]
+    return None
+
+
+async def maxsoup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Unlock G-Max Factor: 10 Dynamax Orbs + 100,000 RR."""
+    user = update.effective_user
+    args = context.args or []
+    conn = sqlite3.connect("ZNX.db")
+    try:
+        if not args:
+            rows = conn.execute(
+                "SELECT id,pokemon_name,level FROM user_pokemon WHERE user_id=? "
+                "AND COALESCE(is_gmax,0)=0 ORDER BY id", (user.id,)).fetchall()
+            eligible = [(i, n, lv) for i, n, lv in rows if _gmax_species_for_name(n)]
+            p = get_user(user.id) or {}
+            head = (f"🌀 <b>G-MAX FACTOR</b>\nCost: <b>10 Dynamax Orbs + 100,000 RR</b>\n"
+                    f"Your Dynamax Orbs: <b>{int(p.get('dynamax_orb') or 0)}</b>\n\n")
+            if not eligible:
+                await update.message.reply_text(
+                    head + "No eligible G-Max species (with an available orb) in your collection.",
+                    parse_mode="HTML")
+                return
+            body = "\n".join(f"• <b>{n}</b> Lv{lv} · <code>/maxsoup {i}</code>"
+                             for i, n, lv in eligible[:30])
+            await update.message.reply_text(
+                head + "Choose a Pokémon:\n" + body, parse_mode="HTML")
+            return
+        sel = args[0]
+        row = None
+        if sel.isdigit():
+            row = conn.execute("SELECT id,pokemon_name FROM user_pokemon WHERE id=? AND user_id=?",
+                               (int(sel), user.id)).fetchone()
+        else:
+            row = conn.execute("SELECT id,pokemon_name FROM user_pokemon WHERE user_id=? "
+                               "AND lower(pokemon_name) LIKE ? ORDER BY id LIMIT 1",
+                               (user.id, f"%{sel.lower()}%")).fetchone()
+        if not row:
+            await update.message.reply_text("Pokémon not found.")
+            return
+        db_id, pname = row
+        sp = _gmax_species_for_name(pname)
+        if not sp:
+            await update.message.reply_text("That species has no G-Max form.")
+            return
+        p = get_user(user.id) or {}
+        if (pname or "").lower().startswith("gigantamax "):
+            await update.message.reply_text("It is already Gigantamax.")
+            return
+        if int(p.get("dynamax_orb") or 0) < 10 or int(p.get("rorupee") or 0) < 100_000:
+            await update.message.reply_text(
+                f"❌ Need 10 Dynamax Orbs (you have {int(p.get('dynamax_orb') or 0)}) "
+                f"and 100,000 RR (you have {int(p.get('rorupee') or 0):,}).")
+            return
+        increment_user(user.id, dynamax_orb=-10, rorupee=-100_000)
+        conn.execute("UPDATE user_pokemon SET is_gmax=1 WHERE id=? AND user_id=?", (db_id, user.id))
+        conn.commit()
+    finally:
+        conn.close()
+    await update.message.reply_text(
+        f"🌀 <b>{pname}</b> awakened its <b>G-Max Factor</b>!\n"
+        f"Equip a <b>G-Max Band</b> and use the G-Max button in battle.",
+        parse_mode="HTML")
+
+
+async def dynamaxup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Upgrade a Pokémon's Dynamax Level (1–10) using Dynamax Orbs."""
+    user = update.effective_user
+    args = context.args or []
+    conn = sqlite3.connect("ZNX.db")
+    try:
+        row = None
+        if args:
+            sel = args[0]
+            if sel.isdigit():
+                row = conn.execute("SELECT id,pokemon_name,COALESCE(dynamax_level,1) FROM user_pokemon "
+                                   "WHERE id=? AND user_id=?", (int(sel), user.id)).fetchone()
+            else:
+                row = conn.execute("SELECT id,pokemon_name,COALESCE(dynamax_level,1) FROM user_pokemon "
+                                   "WHERE user_id=? AND lower(pokemon_name) LIKE ? ORDER BY id LIMIT 1",
+                                   (user.id, f"%{sel.lower()}%")).fetchone()
+        if not row:
+            await update.message.reply_text(
+                "Usage: /dynamaxup <pokemon|id>\nCost: 1 Dynamax Orb per level (max Lv.10).")
+            return
+        db_id, pname, lvl = int(row[0]), row[1], int(row[2] or 1)
+        if lvl >= 10:
+            await update.message.reply_text(f"{pname} is already Dynamax Level 10.")
+            return
+        p = get_user(user.id) or {}
+        if int(p.get("dynamax_orb") or 0) < 1:
+            await update.message.reply_text("❌ You need at least 1 Dynamax Orb.")
+            return
+        increment_user(user.id, dynamax_orb=-1)
+        conn.execute("UPDATE user_pokemon SET dynamax_level=? WHERE id=? AND user_id=?",
+                     (lvl + 1, db_id, user.id))
+        conn.commit()
+    finally:
+        conn.close()
+    await update.message.reply_text(
+        f"🌀 <b>{pname}</b> is now <b>Dynamax Level {lvl + 1}</b> "
+        f"(HP ×{1.5 + 0.05 * (lvl + 1):.2f}).", parse_mode="HTML")
+
+
 def _build_inventory_main_text(user_id: int) -> str:
     """Build the main inventory page HTML text."""
     conn = sqlite3.connect("ZNX.db")
@@ -13637,13 +13771,22 @@ async def inventory_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             for _idx, _lbl in _ancient_items:
                 if int(_vr[_idx]) > 0:
                     key_lines.append(f"{_lbl}: {int(_vr[_idx]):,}")
-            _stone_items = (
-                (5, "🌙 <b>Lunar Stone</b>"), (6, "🌧️ <b>Rainy Stone</b>"),
-                (7, "🌫️ <b>Mist Stone</b>"), (8, "⛈️ <b>Thunder Stone</b>"),
-                (9, "🌊 <b>Tidal Stone</b>"), (10, "🧛 <b>Vampiric Stone</b>"),
-                (11, "👑 <b>Almian Stone</b>"), (12, "🌌 <b>Galactic Stone</b>"),
-            )
-            _owned_stones = [(lbl, int(_vr[i])) for i, lbl in _stone_items if int(_vr[i]) > 0]
+            _stone_emoji = {
+                "lunar stone": "🌙", "rain stone": "🌧️", "mist stone": "🌫️",
+                "thunderstorm stone": "⛈️", "tidal stone": "🌊",
+                "vampiric stone": "🧛", "almian stone": "👑", "galactic stone": "🌌",
+            }
+            _sconn = sqlite3.connect("ZNX.db")
+            try:
+                _srows = _sconn.execute(
+                    "SELECT stone_name, SUM(quantity) FROM user_stones "
+                    "WHERE user_id=? AND quantity>0 GROUP BY lower(trim(stone_name))",
+                    (uid,)).fetchall()
+            finally:
+                _sconn.close()
+            _owned_stones = [(f"{_stone_emoji.get(str(n).strip().lower(), '🪨')} "
+                              f"<b>{n}</b>", int(q or 0))
+                             for n, q in _srows if str(n).strip().lower() in _stone_emoji]
             if _owned_stones:
                 key_lines.append("")
                 key_lines.append("🪨 <b><u>Variant Stones</u></b>")
@@ -17637,6 +17780,468 @@ def _make_rare_form_cmd(stone_name: str):
         text, kb = _rare_form_list_page(user.id, stone_name, 0)
         await update.message.reply_text(text, reply_markup=kb, parse_mode="HTML")
     return _cmd
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# ANCIENT AWAKENING + SHINY ANCIENT (transformation-only; never wild-spawned)
+# ══════════════════════════════════════════════════════════════════════════════
+ANCIENT_ROSTER = [
+    "Groudon", "Kyogre", "Rayquaza", "Mewtwo", "Dialga", "Palkia", "Giratina",
+    "Kyurem", "Necrozma", "Arceus", "Lugia", "Ho-Oh", "Zacian", "Zamazenta",
+    "Eternatus", "Zygarde", "Charizard", "Garchomp", "Tyranitar", "Metagross",
+    "Salamence", "Lucario", "Dragonite", "Hydreigon", "Dragapult", "Baxcalibur",
+    "Volcarona", "Zoroark", "Gengar", "Gyarados", "Blaziken", "Greninja",
+    "Sceptile", "Gardevoir", "Gallade", "Aerodactyl", "Kangaskhan", "Scizor",
+    "Houndoom", "Manectric",
+]
+_ANCIENT_ROSTER_LC = {n.lower() for n in ANCIENT_ROSTER}
+ANCIENT_TABLET_COST = 3
+ANCIENT_STARLIGHT_COST = 2
+ANCIENT_RR_COST = 5_000_000
+SHINY_ANCIENT_PRISM_COST = 5
+ANCIENT_PAGE = 8
+_DMAX_EXCLUDED = {"zacian", "zamazenta", "eternatus"}
+
+
+def _variant_images_init() -> None:
+    conn = sqlite3.connect("ZNX.db")
+    try:
+        conn.execute("CREATE TABLE IF NOT EXISTS variant_images (kind TEXT, key TEXT, file_id TEXT, PRIMARY KEY(kind,key))")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _variant_image(kind: str, key: str) -> str | None:
+    try:
+        _variant_images_init()
+        conn = sqlite3.connect("ZNX.db")
+        try:
+            row = conn.execute("SELECT file_id FROM variant_images WHERE kind=? AND lower(key)=lower(?)",
+                               (kind, key)).fetchone()
+        finally:
+            conn.close()
+        return row[0] if row else None
+    except Exception:
+        return None
+
+
+def _base_species(name: str) -> str:
+    n = (name or "").strip()
+    for p in ("Shiny Ancient ", "Ancient ", "Gigantamax ", "Mega ", "Shiny "):
+        if n.lower().startswith(p.lower()):
+            n = n[len(p):].strip()
+    if " (Gmax)" in n:
+        n = n.replace(" (Gmax)", "")
+    return n
+
+
+def _ancient_inventory(user_id: int) -> dict:
+    p = get_user(user_id) or {}
+    return {
+        "tablet": int(p.get("ancient_relic_tablet") or 0),
+        "starlight": int(p.get("primordial_starlight") or 0),
+        "prism": int(p.get("celestial_prism") or 0),
+        "rr": int(p.get("rorupee") or 0),
+    }
+
+
+def _ancient_eligible(user_id: int, *, shiny_stage: bool = False):
+    conn = sqlite3.connect("ZNX.db")
+    try:
+        rows = conn.execute(
+            "SELECT id, pokemon_name, level, COALESCE(special_tag,'') FROM user_pokemon "
+            "WHERE user_id=? ORDER BY level DESC, id ASC", (user_id,)).fetchall()
+    finally:
+        conn.close()
+    out = []
+    for db_id, name, level, tag in rows:
+        base = _base_species(name)
+        up = (tag or "").upper()
+        if shiny_stage:
+            if up == "ANCIENT" and "SHINY" not in up:
+                out.append((db_id, name, int(level or 0)))
+        else:
+            if up or " (gmax)" in (name or "").lower():
+                continue
+            if base.lower() in _ANCIENT_ROSTER_LC and int(level or 0) >= 100:
+                out.append((db_id, name, int(level or 0)))
+    return out
+
+
+def _ancient_checklist_text(inv: dict) -> str:
+    def mark(have, need):
+        return "✅" if have >= need else "❌"
+    return (
+        "🏛️ <b><u>ANCIENT AWAKENING</u></b>\n\n"
+        "<b>Requirements</b>\n"
+        f"{mark(inv['tablet'], ANCIENT_TABLET_COST)} Ancient Relic Tablet: "
+        f"<b>{inv['tablet']}/{ANCIENT_TABLET_COST}</b>\n"
+        f"{mark(inv['starlight'], ANCIENT_STARLIGHT_COST)} Primordial Starlight: "
+        f"<b>{inv['starlight']}/{ANCIENT_STARLIGHT_COST}</b>\n"
+        f"{mark(inv['rr'], ANCIENT_RR_COST)} RoRupees: "
+        f"<b>{inv['rr']:,}/{ANCIENT_RR_COST:,}</b>\n\n"
+        "<i>Select a Lv.100 base Pokémon from the 40-species Ancient roster.</i>")
+
+
+async def ancient_awaken_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _ancient_awaken_entry(update, context)
+
+
+async def _ancient_awaken_entry(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not user or not is_registered(user.id):
+        await update.message.reply_text("You haven't registered yet! Type /start to begin.")
+        return
+    inv = _ancient_inventory(user.id)
+    if inv["tablet"] < ANCIENT_TABLET_COST or inv["starlight"] < ANCIENT_STARLIGHT_COST or inv["rr"] < ANCIENT_RR_COST:
+        await update.message.reply_text(_ancient_checklist_text(inv), parse_mode="HTML")
+        return
+    eligible = _ancient_eligible(user.id)
+    if not eligible:
+        await update.message.reply_text(
+            _ancient_checklist_text(inv) +
+            "\n\n<i>You have no eligible Lv.100 base Pokémon from the roster.</i>",
+            parse_mode="HTML")
+        return
+    await _ancient_send_page(update.message, user.id, 0)
+
+
+async def _ancient_send_page(message, uid: int, page: int) -> None:
+    eligible = _ancient_eligible(uid)
+    pages = max(1, (len(eligible) + ANCIENT_PAGE - 1) // ANCIENT_PAGE)
+    page = max(0, min(page, pages - 1))
+    rows = eligible[page * ANCIENT_PAGE:(page + 1) * ANCIENT_PAGE]
+    kb = [[InlineKeyboardButton(f"{n} Lv{lv}", callback_data=f"ancaw:{uid}:{db}")]
+          for db, n, lv in rows]
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("◀ Prev", callback_data=f"ancpg:{uid}:{page-1}"))
+    nav.append(InlineKeyboardButton(f"{page+1}/{pages}", callback_data=f"ancpg:{uid}:{page}"))
+    if page < pages - 1:
+        nav.append(InlineKeyboardButton("Next ▶", callback_data=f"ancpg:{uid}:{page+1}"))
+    kb.append(nav)
+    await message.reply_text(
+        "🏛️ <b>Which Pokémon will you Awaken?</b>\n"
+        "<i>Cost: 3 Tablets, 2 Starlight, 5,000,000 RR · unlocks Lv.150 cap</i>",
+        reply_markup=InlineKeyboardMarkup(kb), parse_mode="HTML")
+
+
+async def ancient_page_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    try:
+        _, uid_s, page_s = q.data.split(":")
+        uid, page = int(uid_s), int(page_s)
+    except Exception:
+        await q.answer("Invalid.", show_alert=True); return
+    if not await validate_owner(q, uid):
+        return
+    await q.answer()
+    eligible = _ancient_eligible(uid)
+    pages = max(1, (len(eligible) + ANCIENT_PAGE - 1) // ANCIENT_PAGE)
+    page = max(0, min(page, pages - 1))
+    rows = eligible[page * ANCIENT_PAGE:(page + 1) * ANCIENT_PAGE]
+    kb = [[InlineKeyboardButton(f"{n} Lv{lv}", callback_data=f"ancaw:{uid}:{db}")]
+          for db, n, lv in rows]
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("◀ Prev", callback_data=f"ancpg:{uid}:{page-1}"))
+    nav.append(InlineKeyboardButton(f"{page+1}/{pages}", callback_data=f"ancpg:{uid}:{page}"))
+    if page < pages - 1:
+        nav.append(InlineKeyboardButton("Next ▶", callback_data=f"ancpg:{uid}:{page+1}"))
+    kb.append(nav)
+    try:
+        await q.edit_message_text(
+            "🏛️ <b>Which Pokémon will you Awaken?</b>\n"
+            "<i>Cost: 3 Tablets, 2 Starlight, 5,000,000 RR · unlocks Lv.150 cap</i>",
+            reply_markup=InlineKeyboardMarkup(kb), parse_mode="HTML")
+    except Exception:
+        pass
+
+
+async def ancient_pick_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    try:
+        _, uid_s, db_s = q.data.split(":")
+        uid, db_id = int(uid_s), int(db_s)
+    except Exception:
+        await q.answer("Invalid.", show_alert=True); return
+    if not await validate_owner(q, uid):
+        return
+    conn = sqlite3.connect("ZNX.db")
+    try:
+        row = conn.execute("SELECT pokemon_name, level, COALESCE(special_tag,'') FROM user_pokemon "
+                           "WHERE id=? AND user_id=?", (db_id, uid)).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        await q.answer("Pokémon not found.", show_alert=True); return
+    name, level, tag = row
+    inv = _ancient_inventory(uid)
+    if inv["tablet"] < ANCIENT_TABLET_COST or inv["starlight"] < ANCIENT_STARLIGHT_COST or inv["rr"] < ANCIENT_RR_COST:
+        await q.answer("Requirements changed — check /ancient again.", show_alert=True); return
+    await q.answer()
+    try:
+        await q.edit_message_text(
+            f"⚠️ Awaken <b>{name}</b> into <b>Ancient {_base_species(name)}</b>?\n\n"
+            f"• 3× Ancient Relic Tablet\n• 2× Primordial Starlight\n• 5,000,000 RR\n"
+            "• Unlocks Lv.150 cap (IVs/EVs/moves preserved)",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("✅ Awaken", callback_data=f"ancconf:{uid}:{db_id}"),
+                InlineKeyboardButton("❌ Cancel", callback_data=f"anccancel:{uid}"),
+            ]]), parse_mode="HTML")
+    except Exception:
+        pass
+
+
+async def ancient_confirm_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    try:
+        _, uid_s, db_s = q.data.split(":")
+        uid, db_id = int(uid_s), int(db_s)
+    except Exception:
+        await q.answer("Invalid.", show_alert=True); return
+    if not await validate_owner(q, uid):
+        return
+    inv = _ancient_inventory(uid)
+    if inv["tablet"] < ANCIENT_TABLET_COST or inv["starlight"] < ANCIENT_STARLIGHT_COST or inv["rr"] < ANCIENT_RR_COST:
+        await q.answer("You no longer meet the requirements.", show_alert=True); return
+    conn = sqlite3.connect("ZNX.db")
+    try:
+        row = conn.execute("SELECT pokemon_name, level, COALESCE(special_tag,'') FROM user_pokemon "
+                           "WHERE id=? AND user_id=?", (db_id, uid)).fetchone()
+        if not row or (row[2] or "").strip():
+            await q.answer("That Pokémon cannot be Awakened.", show_alert=True); return
+        base = _base_species(row[0])
+        if base.lower() not in _ANCIENT_ROSTER_LC or int(row[1] or 0) < 100:
+            await q.answer("That Pokémon is not eligible.", show_alert=True); return
+        increment_user(uid, ancient_relic_tablet=-ANCIENT_TABLET_COST,
+                       primordial_starlight=-ANCIENT_STARLIGHT_COST, rorupee=-ANCIENT_RR_COST)
+        conn.execute("UPDATE user_pokemon SET pokemon_name=?, special_tag='ANCIENT' WHERE id=? AND user_id=?",
+                     (f"Ancient {base}", db_id, uid))
+        conn.commit()
+    finally:
+        conn.close()
+    await q.answer("✨ Ancient Awakening complete!")
+    img = _variant_image("ancient", base)
+    text = (f"🏛️✨ <b>ANCIENT AWAKENING!</b>\n\n"
+            f"<b>{base}</b> has awakened into <b>Ancient {base}</b>!\n"
+            "Level cap raised to <b>150</b>. IVs/EVs/moves preserved.\n"
+            "<i>Primordial aura: -15% super-effective damage, every 3rd turn shockwave.</i>")
+    try:
+        if img:
+            await q.message.reply_photo(img, caption=text, parse_mode="HTML")
+        else:
+            await q.edit_message_text(text, parse_mode="HTML")
+    except Exception:
+        try:
+            await q.edit_message_text(text, parse_mode="HTML")
+        except Exception:
+            pass
+
+
+async def ancient_cancel_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    await q.answer()
+    try:
+        await q.edit_message_text("❌ Ancient Awakening cancelled.")
+    except Exception:
+        pass
+
+
+def _shiny_ancient_eligible(user_id: int):
+    return _ancient_eligible(user_id, shiny_stage=True)
+
+
+async def shinyancient_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not user or not is_registered(user.id):
+        await update.message.reply_text("You haven't registered yet! Type /start to begin.")
+        return
+    inv = _ancient_inventory(user.id)
+    eligible = _shiny_ancient_eligible(user.id)
+    if inv["prism"] < SHINY_ANCIENT_PRISM_COST:
+        await update.message.reply_text(
+            f"👁️ <b>SHINY ANCIENT RITUAL</b>\n\n"
+            f"❌ Celestial Prism: <b>{inv['prism']}/{SHINY_ANCIENT_PRISM_COST}</b>\n\n"
+            "<i>Celestial Prisms drop from /hunt (1 in 10,000), tournaments and the Black Market.</i>",
+            parse_mode="HTML")
+        return
+    if not eligible:
+        await update.message.reply_text("You have no non-shiny Ancient Pokémon to awaken.")
+        return
+    kb = [[InlineKeyboardButton(f"✨ {n} Lv{lv}", callback_data=f"shyaw:{user.id}:{db}")]
+          for db, n, lv in eligible[:ANCIENT_PAGE]]
+    await update.message.reply_text(
+        f"👁️ <b>SHINY ANCIENT RITUAL</b>\nCost: <b>{SHINY_ANCIENT_PRISM_COST}× Celestial Prism</b>\n\n"
+        "Choose a non-shiny Ancient Pokémon:", reply_markup=InlineKeyboardMarkup(kb),
+        parse_mode="HTML")
+
+
+async def shiny_ancient_pick_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    try:
+        _, uid_s, db_s = q.data.split(":")
+        uid, db_id = int(uid_s), int(db_s)
+    except Exception:
+        await q.answer("Invalid.", show_alert=True); return
+    if not await validate_owner(q, uid):
+        return
+    inv = _ancient_inventory(uid)
+    if inv["prism"] < SHINY_ANCIENT_PRISM_COST:
+        await q.answer("Not enough Celestial Prisms.", show_alert=True); return
+    conn = sqlite3.connect("ZNX.db")
+    try:
+        row = conn.execute("SELECT pokemon_name FROM user_pokemon WHERE id=? AND user_id=? "
+                           "AND UPPER(COALESCE(special_tag,''))='ANCIENT'", (db_id, uid)).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        await q.answer("Ancient Pokémon not found.", show_alert=True); return
+    await q.answer()
+    try:
+        await q.edit_message_text(
+            f"⚠️ Spend <b>{SHINY_ANCIENT_PRISM_COST}× Celestial Prism</b> to turn "
+            f"<b>{row[0]}</b> into a <b>Shiny Ancient</b>?",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("✅ Confirm", callback_data=f"shyconf:{uid}:{db_id}"),
+                InlineKeyboardButton("❌ Cancel", callback_data=f"anccancel:{uid}"),
+            ]]), parse_mode="HTML")
+    except Exception:
+        pass
+
+
+async def shiny_ancient_confirm_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    try:
+        _, uid_s, db_s = q.data.split(":")
+        uid, db_id = int(uid_s), int(db_s)
+    except Exception:
+        await q.answer("Invalid.", show_alert=True); return
+    if not await validate_owner(q, uid):
+        return
+    inv = _ancient_inventory(uid)
+    if inv["prism"] < SHINY_ANCIENT_PRISM_COST:
+        await q.answer("Not enough Celestial Prisms.", show_alert=True); return
+    conn = sqlite3.connect("ZNX.db")
+    try:
+        row = conn.execute("SELECT pokemon_name FROM user_pokemon WHERE id=? AND user_id=? "
+                           "AND UPPER(COALESCE(special_tag,''))='ANCIENT'", (db_id, uid)).fetchone()
+        if not row:
+            await q.answer("Ancient Pokémon not found.", show_alert=True); return
+        base = _base_species(row[0])
+        increment_user(uid, celestial_prism=-SHINY_ANCIENT_PRISM_COST)
+        conn.execute("UPDATE user_pokemon SET pokemon_name=?, special_tag='SHINYANCIENT' "
+                     "WHERE id=? AND user_id=?", (f"Shiny Ancient {base}", db_id, uid))
+        conn.commit()
+    finally:
+        conn.close()
+    await q.answer("✨ Shiny Ancient ritual complete!")
+    img = _variant_image("shinyancient", base)
+    text = (f"👁️✨ <b>SHINY ANCIENT!</b>\n\n"
+            f"<b>{base}</b> now shines as <b>Shiny Ancient {base}</b>!\n"
+            "White-gold halo · +10% Critical Hit Rate · Lv.150 cap.")
+    try:
+        if img:
+            await q.message.reply_photo(img, caption=text, parse_mode="HTML")
+        else:
+            await q.edit_message_text(text, parse_mode="HTML")
+    except Exception:
+        try:
+            await q.edit_message_text(text, parse_mode="HTML")
+        except Exception:
+            pass
+
+
+async def giveancientitem_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _ap_is_admin(update.effective_user.id):
+        await update.message.reply_text("❌ Admin only."); return
+    args = context.args or []
+    if len(args) < 3 or not args[1].isdigit():
+        await update.message.reply_text(
+            "Usage: /giveancientitem <user_id> <tablet|starlight|prism> <amount>")
+        return
+    uid = int(args[0].lstrip('@')) if not args[0].isdigit() else int(args[0])
+    kind = args[1].lower(); qty = max(1, int(args[2]))
+    col = {"tablet": "ancient_relic_tablet", "starlight": "primordial_starlight",
+           "prism": "celestial_prism"}.get(kind)
+    if not col:
+        await update.message.reply_text("Kind must be tablet, starlight or prism."); return
+    if not get_user(uid):
+        await update.message.reply_text("User not registered."); return
+    increment_user(uid, **{col: qty})
+    await update.message.reply_text(f"✅ Gave {qty}× {kind} to {uid}.")
+
+
+async def givestone_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _ap_is_admin(update.effective_user.id):
+        await update.message.reply_text("❌ Admin only."); return
+    args = context.args or []
+    if len(args) < 3 or not args[1].isdigit():
+        await update.message.reply_text("Usage: /givestone <user_id> <stone name> <amount>")
+        return
+    uid = int(args[0]); qty = max(1, int(args[2]))
+    raw = " ".join(args[1:-1]).strip().lower().replace("thunder stone", "thunderstorm stone").replace("rainy stone", "rain stone")
+    match = next((s for s in RARE_FORM_STONES if s.lower() == raw), None)
+    if not match:
+        await update.message.reply_text("Unknown stone. Example: Lunar Stone"); return
+    if not get_user(uid):
+        await update.message.reply_text("User not registered."); return
+    conn = sqlite3.connect("ZNX.db")
+    try:
+        conn.execute("INSERT INTO user_stones (user_id, stone_name, quantity) VALUES (?,?,?) "
+                     "ON CONFLICT(user_id, stone_name) DO UPDATE SET quantity=quantity+excluded.quantity",
+                     (uid, match, qty))
+        conn.commit()
+    finally:
+        conn.close()
+    await update.message.reply_text(f"✅ Gave {qty}× {match} to {uid}.")
+
+
+async def setancientimg_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _ap_is_admin(update.effective_user.id):
+        await update.message.reply_text("❌ Admin only."); return
+    msg = update.message
+    if not msg.reply_to_message or not msg.reply_to_message.photo:
+        await msg.reply_text("Reply to a photo with /setancientimg <pokemon> <yes|no>"); return
+    args = context.args or []
+    if not args:
+        await msg.reply_text("Usage: /setancientimg <pokemon> <shiny yes|no> (reply to photo)"); return
+    shiny = args[-1].lower() in ("yes", "shiny", "true", "1")
+    name = " ".join(args[:-1]) if args[-1].lower() in ("yes", "no", "shiny", "true", "false", "1", "0") else " ".join(args)
+    fid = msg.reply_to_message.photo[-1].file_id
+    _variant_images_init()
+    conn = sqlite3.connect("ZNX.db")
+    try:
+        conn.execute("INSERT INTO variant_images (kind,key,file_id) VALUES (?,?,?) "
+                     "ON CONFLICT(kind,key) DO UPDATE SET file_id=excluded.file_id",
+                     ("shinyancient" if shiny else "ancient", name, fid))
+        conn.commit()
+    finally:
+        conn.close()
+    await msg.reply_text(f"✅ Saved {'Shiny Ancient' if shiny else 'Ancient'} image for {name}.")
+
+
+async def setgmaximg_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _ap_is_admin(update.effective_user.id):
+        await update.message.reply_text("❌ Admin only."); return
+    msg = update.message
+    if not msg.reply_to_message or not msg.reply_to_message.photo:
+        await msg.reply_text("Reply to a photo with /setgmaximg <pokemon>"); return
+    name = " ".join(context.args or []).strip()
+    if not name:
+        await msg.reply_text("Usage: /setgmaximg <pokemon> (reply to photo)"); return
+    fid = msg.reply_to_message.photo[-1].file_id
+    _variant_images_init()
+    conn = sqlite3.connect("ZNX.db")
+    try:
+        conn.execute("INSERT INTO variant_images (kind,key,file_id) VALUES (?,?,?) "
+                     "ON CONFLICT(kind,key) DO UPDATE SET file_id=excluded.file_id",
+                     ("gmax", name, fid))
+        conn.commit()
+    finally:
+        conn.close()
+    await msg.reply_text(f"✅ Saved G-Max image for {name}.")
 
 
 async def stones_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -48888,7 +49493,18 @@ def main() -> None:
     application.add_handler(CommandHandler("dex", dex_catalog_cmd))
     application.add_handler(CommandHandler("pokedex", dex_catalog_cmd))
     application.add_handler(CommandHandler("pokemon", dex_catalog_cmd))
-    application.add_handler(CommandHandler("ancient", ancient_cmd))
+    application.add_handler(CommandHandler("ancient", ancient_awaken_cmd))
+    application.add_handler(CommandHandler("shinyancient", shinyancient_cmd))
+    application.add_handler(CommandHandler("giveancientitem", giveancientitem_cmd))
+    application.add_handler(CommandHandler("givestone", givestone_cmd))
+    application.add_handler(CommandHandler("setancientimg", setancientimg_cmd))
+    application.add_handler(CommandHandler("setgmaximg", setgmaximg_cmd))
+    application.add_handler(CallbackQueryHandler(ancient_page_cb, pattern="^ancpg:"))
+    application.add_handler(CallbackQueryHandler(ancient_pick_cb, pattern="^ancaw:"))
+    application.add_handler(CallbackQueryHandler(ancient_confirm_cb, pattern="^ancconf:"))
+    application.add_handler(CallbackQueryHandler(ancient_cancel_cb, pattern="^anccancel:"))
+    application.add_handler(CallbackQueryHandler(shiny_ancient_pick_cb, pattern="^shyaw:"))
+    application.add_handler(CallbackQueryHandler(shiny_ancient_confirm_cb, pattern="^shyconf:"))
     application.add_handler(CommandHandler("nurse", nurse_cmd))
     application.add_handler(CommandHandler("pc", pc_cmd))
     application.add_handler(CommandHandler("mysterygift", mysterygift_cmd))
@@ -49170,6 +49786,9 @@ def main() -> None:
     application.add_handler(CommandHandler("chapterpass", chapterpass_cmd))
     application.add_handler(CommandHandler("gmaxorb", gmaxorb_cmd))
     application.add_handler(CommandHandler("gmax", gmax_cmd))
+    application.add_handler(CommandHandler("maxsoup", maxsoup_cmd))
+    application.add_handler(CommandHandler("gmaxunlock", maxsoup_cmd))
+    application.add_handler(CommandHandler("dynamaxup", dynamaxup_cmd))
     application.add_handler(CommandHandler("frostshop", frostshop_cmd))
     application.add_handler(CallbackQueryHandler(frost_shop_callback, pattern="^frostbuy:"))
     application.add_handler(CommandHandler("refreshchapters", chapter_refresh_cmd))
