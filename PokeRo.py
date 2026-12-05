@@ -13612,6 +13612,44 @@ async def inventory_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             key_lines.append(f"\U0001f52e <b>Guardian Tokens</b>: {int((_gt or [0])[0]):,} (use /useaura)")
         except Exception:
             pass
+        try:
+            _vconn = sqlite3.connect("ZNX.db")
+            _vr = _vconn.execute(
+                "SELECT COALESCE(dynamax_orb,0), COALESCE(has_gmax_band,0), "
+                "COALESCE(ancient_relic_tablet,0), COALESCE(primordial_starlight,0), "
+                "COALESCE(celestial_prism,0), COALESCE(lunar_stone,0), "
+                "COALESCE(rainy_stone,0), COALESCE(mist_stone,0), "
+                "COALESCE(thunder_stone,0), COALESCE(tidal_stone,0), "
+                "COALESCE(vampiric_stone,0), COALESCE(almian_stone,0), "
+                "COALESCE(galactic_stone,0) FROM users WHERE user_id=?", (uid,)
+            ).fetchone()
+            _vconn.close()
+            _vr = _vr or (0,) * 13
+            if int(_vr[0]) > 0:
+                key_lines.append(f"🔴 <b>Dynamax Orb</b>: {int(_vr[0]):,}")
+            if int(_vr[1]) > 0:
+                key_lines.append("🟣 <b>G-Max Band</b>: Owned")
+            _ancient_items = (
+                (2, "🏛️ <b>Ancient Relic Tablet</b>"),
+                (3, "✨ <b>Primordial Starlight</b>"),
+                (4, "🔮 <b>Celestial Prism</b>"),
+            )
+            for _idx, _lbl in _ancient_items:
+                if int(_vr[_idx]) > 0:
+                    key_lines.append(f"{_lbl}: {int(_vr[_idx]):,}")
+            _stone_items = (
+                (5, "🌙 <b>Lunar Stone</b>"), (6, "🌧️ <b>Rainy Stone</b>"),
+                (7, "🌫️ <b>Mist Stone</b>"), (8, "⛈️ <b>Thunder Stone</b>"),
+                (9, "🌊 <b>Tidal Stone</b>"), (10, "🧛 <b>Vampiric Stone</b>"),
+                (11, "👑 <b>Almian Stone</b>"), (12, "🌌 <b>Galactic Stone</b>"),
+            )
+            _owned_stones = [(lbl, int(_vr[i])) for i, lbl in _stone_items if int(_vr[i]) > 0]
+            if _owned_stones:
+                key_lines.append("")
+                key_lines.append("🪨 <b><u>Variant Stones</u></b>")
+                key_lines.extend(f"{lbl}: {qty:,}" for lbl, qty in _owned_stones)
+        except Exception:
+            pass
         content = "\U0001f392 <b><u>Key Items</u></b>\n\n" + "\n".join(key_lines)
         parse_mode = "HTML"
 
