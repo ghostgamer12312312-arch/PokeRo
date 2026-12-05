@@ -3207,6 +3207,52 @@ async def _user_has_dynamax_band(user_id: int) -> bool:
     return bool(profile.get("has_dynamax_band"))
 
 
+# ── Ultra-rare hunt drops (Stage 1) ───────────────────────────────────────────
+# Every entry is (db_column, display_name, 1-in-N chance, alert emoji).
+HUNT_RARE_DROPS = (
+    ("ancient_relic_tablet", "Ancient Relic Tablet", 11000, "🏛️"),
+    ("primordial_starlight", "Primordial Starlight", 10500, "✨"),
+    ("celestial_prism", "Celestial Prism", 10000, "🔮"),
+    ("lunar_stone", "Lunar Stone", 12000, "🌙"),
+    ("rainy_stone", "Rainy Stone", 12500, "🌧️"),
+    ("mist_stone", "Mist Stone", 13000, "🌫️"),
+    ("thunder_stone", "Thunder Stone", 13500, "⛈️"),
+    ("tidal_stone", "Tidal Stone", 14000, "🌊"),
+    ("vampiric_stone", "Vampiric Stone", 15000, "🧛"),
+    ("almian_stone", "Almian Stone", 15500, "👑"),
+    ("galactic_stone", "Galactic Stone", 16000, "🌌"),
+)
+HUNT_RARE_LOCK = asyncio.Lock()
+
+
+async def _hunt_award_win_drops(user_id: int, trainer_name: str, bot) -> None:
+    """Called ONLY when a wild hunt battle is won.
+
+    Increments the persistent win counter and rolls every ultra-rare drop.
+    Uses a lock so two simultaneous wins can never double-count or
+    double-award the same roll batch.
+    """
+    async with HUNT_RARE_LOCK:
+        increment_user(user_id, hunt_win_count=1)
+        found = []
+        for col, label, rate, emoji in HUNT_RARE_DROPS:
+            if random.randint(1, rate) == 1:
+                increment_user(user_id, **{col: 1})
+                found.append((col, label, rate, emoji))
+    if not found:
+        return
+    name = trainer_name or str(user_id)
+    for col, label, rate, emoji in found:
+        text = (f"{emoji}💎 <b><u>MYTHIC HUNT DROP!</u></b>\n\n"
+                f"<b>{html.escape(str(name))}</b> just found an ultra-rare "
+                f"<b>{html.escape(label)}</b> in the wild!\n\n"
+                f"<i>Chance: 1 in {rate:,}</i>")
+        for dest in (PokeRo_GROUP_ID,):
+            try:
+                await bot.send_message(chat_id=dest, text=text, parse_mode="HTML")
+            except Exception:
+                pass
+
 
 # Nature Data
 NATURES = {
@@ -3380,7 +3426,16 @@ def init_db():
         "ice_frost_catches INTEGER DEFAULT 0", "battles_won INTEGER DEFAULT 0",
         "qualified_referrals INTEGER DEFAULT 0", "winter_title TEXT DEFAULT ''",
         "active_title TEXT DEFAULT ''",
-        "winter_ref_paid INTEGER DEFAULT 0", "winter_last_cycle INTEGER DEFAULT -1"
+        "winter_ref_paid INTEGER DEFAULT 0", "winter_last_cycle INTEGER DEFAULT -1",
+        # Dynamax / G-Max / Ancient / variant-stone inventory (Stage 1)
+        "dynamax_orb INTEGER DEFAULT 0", "has_gmax_band INTEGER DEFAULT 0",
+        "ancient_relic_tablet INTEGER DEFAULT 0", "primordial_starlight INTEGER DEFAULT 0",
+        "celestial_prism INTEGER DEFAULT 0",
+        "lunar_stone INTEGER DEFAULT 0", "rainy_stone INTEGER DEFAULT 0",
+        "mist_stone INTEGER DEFAULT 0", "thunder_stone INTEGER DEFAULT 0",
+        "tidal_stone INTEGER DEFAULT 0", "vampiric_stone INTEGER DEFAULT 0",
+        "almian_stone INTEGER DEFAULT 0", "galactic_stone INTEGER DEFAULT 0",
+        "hunt_win_count INTEGER DEFAULT 0", "police_ban_until INTEGER DEFAULT 0"
     ]
     # Add boosted_stats column to user_pokemon if not present
     try:
@@ -9083,6 +9138,13 @@ async def battle_move_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             query.message.chat_id,
             is_win=True
         )
+
+        # ── Win-only hunt counter + ultra-rare Ancient/Stone drops ──────────
+        try:
+            await _hunt_award_win_drops(
+                user.id, getattr(user, "first_name", "") or str(user.id), context.bot)
+        except Exception as _drop_err:
+            logger.error(f"[HUNT DROP] {_drop_err}")
 
         # ── Daily RR: full reward before cap, reduced reward after cap ──────
         # After the 5,000 RR cap is reached, trainers still earn RR but at a

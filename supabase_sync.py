@@ -119,13 +119,87 @@ def _restore_db(path: str, gz_bytes: bytes) -> None:
                 pass
 
 
-def push_db(path: str, *, timeout: float = 90.0) -> bool:
-    """Upload a gzip'd copy of `path` to Supabase Storage. True on success."""
+def _local_freshness(path: str) -> int:
+    """Newest activity timestamp stored in the local SQLite DB (0 on error)."""
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+    except sqlite3.Error:
+        return 0
+    try:
+        best = 0
+        for table, col in (("users", "last_active"), ("users", "joined_at")):
+            try:
+                row = con.execute(
+                    f'SELECT MAX("{col}") FROM "{table}"').fetchone()
+                if row and isinstance(row[0], (int, float)):
+                    best = max(best, int(row[0]))
+            except sqlite3.Error:
+                continue
+        return best
+    finally:
+        con.close()
+
+
+def _remote_freshness(db_name: str, *, timeout: float = 30.0) -> int:
+    """Newest activity timestamp inside the cloud backup (0 if unavailable)."""
+    try:
+        resp = httpx.get(_object_url(db_name), headers=_headers(), timeout=timeout)
+        if resp.status_code >= 300:
+            return 0
+        raw = gzip.decompress(resp.content)
+        with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
+            tmp.write(raw)
+            tmp_path = tmp.name
+        try:
+            return _local_freshness(tmp_path)
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    except Exception:
+        return 0
+
+
+def _remote_last_modified(url: str, *, timeout: float = 15.0):
+    try:
+        resp = httpx.head(url, headers=_headers(), timeout=timeout)
+        if resp.status_code >= 300:
+            return None
+        lm = resp.headers.get("last-modified")
+        if not lm:
+            return None
+        from email.utils import parsedate_to_datetime
+        return parsedate_to_datetime(lm).timestamp()
+    except Exception:
+        return None
+
+
+def push_db(path: str, *, timeout: float = 90.0, force: bool = False) -> bool:
+    """Upload a gzip'd copy of `path` to Supabase Storage. True on success.
+
+    Stale-write guard: if the local file has not been touched since the cloud
+    backup was last uploaded AND the cloud copy contains strictly newer
+    activity, the push is skipped. This stops an old local copy (e.g. the
+    repo's Dec-1 DB on a dev machine) from overwriting live production
+    backups that are already ahead.
+    """
     if not supabase_enabled() or not os.path.exists(path):
         return False
     if not _push_lock.acquire(blocking=False):
         return False
     try:
+        db_name = os.path.basename(path)
+        if not force:
+            remote_lm = _remote_last_modified(_object_url(db_name))
+            local_mtime = os.path.getmtime(path)
+            if remote_lm and local_mtime < remote_lm - 60:
+                remote_ts = _remote_freshness(db_name)
+                local_ts = _local_freshness(path)
+                if remote_ts and local_ts and remote_ts > local_ts:
+                    print(f"[SUPABASE] skip {db_name}: cloud backup is newer "
+                          f"({remote_ts} > {local_ts}); refusing stale overwrite")
+                    return False
         blob = _dump_db(path)
         headers = _headers()
         headers["Content-Type"] = "application/gzip"
@@ -250,7 +324,16 @@ if __name__ == "__main__":
         print("SUPABASE_URL / SUPABASE_SERVICE_KEY / SUPABASE_BUCKET not set")
         raise SystemExit(1)
     if cmd == "push":
-        push_all()
+        force = "--force" in sys.argv[2:]
+        for name in SYNCED_DBS:
+            if not os.path.exists(name):
+                continue
+            ok = push_db(name, force=force)
+            print(f"push {name}: {'OK' if ok else 'skipped/failed'}")
+    elif cmd == "push-force":
+        for name in SYNCED_DBS:
+            if os.path.exists(name):
+                print(f"push {name}: {'OK' if push_db(name, force=True) else 'failed'}")
     elif cmd == "pull":
         for name in SYNCED_DBS:
             print(f"pull {name}: {'OK' if pull_db(name) else 'no backup in cloud'}")
