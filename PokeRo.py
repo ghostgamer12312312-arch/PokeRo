@@ -3237,14 +3237,14 @@ HUNT_RARE_DROPS = (
     ("ancient_relic_tablet", "Ancient Relic Tablet", 11000, "🏛️"),
     ("primordial_starlight", "Primordial Starlight", 10500, "✨"),
     ("celestial_prism", "Celestial Prism", 10000, "🔮"),
-    ("lunar_stone", "Lunar Stone", 12000, "🌙"),
-    ("rainy_stone", "Rainy Stone", 12500, "🌧️"),
-    ("mist_stone", "Mist Stone", 13000, "🌫️"),
-    ("thunder_stone", "Thunder Stone", 13500, "⛈️"),
-    ("tidal_stone", "Tidal Stone", 14000, "🌊"),
-    ("vampiric_stone", "Vampiric Stone", 15000, "🧛"),
-    ("almian_stone", "Almian Stone", 15500, "👑"),
-    ("galactic_stone", "Galactic Stone", 16000, "🌌"),
+    ("lunar_stone", "Lunar Stone", 15000, "🌙"),
+    ("rainy_stone", "Rainy Stone", 15500, "🌧️"),
+    ("mist_stone", "Mist Stone", 16000, "🌫️"),
+    ("thunder_stone", "Thunder Stone", 16500, "⛈️"),
+    ("tidal_stone", "Tidal Stone", 17000, "🌊"),
+    ("vampiric_stone", "Vampiric Stone", 18000, "🧛"),
+    ("almian_stone", "Almian Stone", 19000, "👑"),
+    ("galactic_stone", "Galactic Stone", 20000, "🌌"),
 )
 HUNT_RARE_LOCK = asyncio.Lock()
 
@@ -21465,6 +21465,7 @@ def _ap_main_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton("\U0001f3c6 Tournament Prizes",   callback_data="ap_tourney")],
         [InlineKeyboardButton("\U0001f381 Item Gifts (TM / Mega / Balls)", callback_data="ap_gift_items")],
         [InlineKeyboardButton("\U0001f3db Ancient & G-Max Admin", callback_data="ap_variants")],
+        [InlineKeyboardButton("\U0001f575 Black Market Manager", callback_data="ap_bm")],
     ])
 
 
@@ -24345,6 +24346,76 @@ async def _ap_render_tour_rules(query, tid: int) -> None:
         parse_mode="HTML", reply_markup=kb)
 
 
+def _bm_ensure() -> None:
+    _eg_init()
+    conn = _eg_db()
+    try:
+        for _col, _ddl in (("currency", "TEXT DEFAULT 'rr'"), ("category", "TEXT DEFAULT 'ultra'")):
+            try:
+                conn.execute(f"ALTER TABLE eg_market ADD COLUMN {_col} {_ddl}")
+            except sqlite3.OperationalError:
+                pass
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _bm_list_text() -> str:
+    _bm_ensure()
+    conn = _eg_db()
+    try:
+        rows = conn.execute("SELECT item,name,price,currency,stock,effect,category "
+                            "FROM eg_market ORDER BY item").fetchall()
+    finally:
+        conn.close()
+    if not rows:
+        return "🕵️ <b>Black Market is empty.</b>"
+    out = ["🕵️ <b><u>BLACK MARKET ITEMS</u></b>\n"]
+    for item, name, price, cur, stock, effect, cat in rows[:60]:
+        out.append(f"• <b>{name}</b> [{item}] — {price:,} {(cur or 'rr').upper()} · "
+                   f"stock {stock} · cat {cat}\n  effect: <code>{effect}</code>")
+    return "\n".join(out)
+
+
+def _bm_parse_effect(effect: str):
+    """Return a callable that grants `effect` to a user, or None."""
+    e = (effect or "").strip()
+    low = e.lower()
+    if low.startswith("stone:"):
+        name = e.split(":", 1)[1].strip()
+        canon = next((s for s in RARE_FORM_STONES if s.lower() == name.lower()), name)
+        def _g(uid, qty=1):
+            conn = sqlite3.connect("ZNX.db")
+            try:
+                conn.execute("INSERT INTO user_stones (user_id, stone_name, quantity) VALUES (?,?,?) "
+                             "ON CONFLICT(user_id, stone_name) DO UPDATE SET quantity=quantity+excluded.quantity",
+                             (uid, canon, max(1, qty)))
+                conn.commit()
+            finally:
+                conn.close()
+        return _g
+    if low.startswith("ancient:"):
+        col = {"tablet": "ancient_relic_tablet", "starlight": "primordial_starlight",
+               "prism": "celestial_prism"}.get(low.split(":", 1)[1].strip())
+        return (lambda uid, qty=1, c=col: increment_user(uid, **{c: max(1, qty)})) if col else None
+    if low.startswith("gmaxorb:"):
+        orb = e.split(":", 1)[1].strip()
+        return lambda uid, qty=1, o=orb: grant_gmax_orb(uid, o, max(1, qty))
+    if low.startswith("tutor:"):
+        num = int(low.split(":", 1)[1])
+        return lambda uid, qty=1, n=num: _tutor_grant(uid, n, max(1, qty))
+    if low.startswith("tm:"):
+        num = int(low.split(":", 1)[1])
+        return lambda uid, qty=1, n=num: _grant_tm(uid, n, max(1, qty))
+    if low.startswith("item:"):
+        col = low.split(":", 1)[1].strip()
+        return lambda uid, qty=1, c=col: increment_user(uid, **{c: max(1, qty)})
+    if low.startswith("key:"):
+        col = low.split(":", 1)[1].strip()
+        return lambda uid, qty=1, c=col: update_user(uid, **{c: 1})
+    return None
+
+
 async def ap_action_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handles free-text/photo input requested from the Ancient & G-Max admin menu."""
     action = context.user_data.get("ap_action")
@@ -24354,6 +24425,53 @@ async def ap_action_input(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if not msg or not _ap_is_admin(update.effective_user.id):
         return
     context.user_data.pop("ap_action", None)
+
+    if action == "ap_bm_add":
+        raw = (msg.text or "").strip()
+        parts = [p.strip() for p in raw.split("|")]
+        if len(parts) < 4:
+            await msg.reply_text("Usage: Name | price | rr/gc | effect | stock\n"
+                                 "Example: Ancient Relic Tablet | 250000 | rr | ancient:tablet | 5\n"
+                                 "Effects: stone:<name>, ancient:tablet/starlight/prism, "
+                                 "gmaxorb:<name>, tutor:<num>, tm:<num>, item:<column>, key:<column>")
+            return
+        name, price_s, currency, effect = parts[0], parts[1], parts[2].lower(), parts[3]
+        stock = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 10
+        if not price_s.isdigit():
+            await msg.reply_text("❌ price must be a number.")
+            return
+        if currency not in ("rr", "gc"):
+            await msg.reply_text("❌ currency must be rr or gc.")
+            return
+        if not _bm_parse_effect(effect):
+            await msg.reply_text("❌ Unknown effect. See usage.")
+            return
+        key = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+        _bm_ensure()
+        conn = _eg_db()
+        try:
+            conn.execute("INSERT OR REPLACE INTO eg_market "
+                         "(item,name,price,stock,max_stock,effect,currency,category) "
+                         "VALUES (?,?,?,?,?,?,?,?)",
+                         (key, name, int(price_s), stock, stock, effect, currency, "ultra"))
+            conn.commit()
+        finally:
+            conn.close()
+        await msg.reply_text(f"✅ Added <b>{name}</b> to Black Market ({price_s} {currency.upper()}).",
+                             parse_mode="HTML")
+        return
+
+    if action == "ap_bm_remove":
+        key = (msg.text or "").strip()
+        _bm_ensure()
+        conn = _eg_db()
+        try:
+            cur = conn.execute("DELETE FROM eg_market WHERE item=? OR lower(name)=lower(?)", (key, key))
+            conn.commit()
+        finally:
+            conn.close()
+        await msg.reply_text("✅ Removed." if cur.rowcount else "❌ Item not found (use key or exact name).")
+        return
 
     if action in ("ap_anc_img", "ap_gmax_img"):
         if not msg.photo and not (msg.reply_to_message and msg.reply_to_message.photo):
@@ -24463,6 +24581,43 @@ async def ap_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     await query.answer()
+
+    # ── Black Market Manager ───────────────────────────────────────────────
+    if data == "ap_bm":
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("➕ Add Item", callback_data="ap_bm_add"),
+             InlineKeyboardButton("🗑 Remove Item", callback_data="ap_bm_remove")],
+            [InlineKeyboardButton("📋 List Items", callback_data="ap_bm_list"),
+             InlineKeyboardButton("🌙 Open 24h", callback_data="ap_bm_open")],
+            [_ap_back_btn()],
+        ])
+        await query.edit_message_text(
+            "🕵️ <b><u>BLACK MARKET MANAGER</u></b>\n\n"
+            "Add ultra-rare items, set RR/GC price, stock and effect.\n"
+            "They appear in /blackmarket when the market is open.",
+            reply_markup=kb, parse_mode="HTML")
+        return
+    if data == "ap_bm_list":
+        await query.edit_message_text(
+            _bm_list_text()[:3900],
+            reply_markup=InlineKeyboardMarkup([_ap_back_btn("ap_bm")]), parse_mode="HTML")
+        return
+    if data in ("ap_bm_add", "ap_bm_remove"):
+        context.user_data["ap_action"] = data
+        prompt = ("Send: <code>Name | price | rr/gc | effect | stock</code>"
+                  if data == "ap_bm_add" else
+                  "Send the item key or exact name to remove.")
+        await query.edit_message_text(
+            f"✍️ {prompt}", reply_markup=InlineKeyboardMarkup([_ap_back_btn("ap_bm")]),
+            parse_mode="HTML")
+        return
+    if data == "ap_bm_open":
+        _eg_init()
+        _eg_meta_set("market_expires", int(time.time()) + 86400)
+        await query.edit_message_text(
+            "✅ Black Market opened for 24 hours.",
+            reply_markup=InlineKeyboardMarkup([_ap_back_btn("ap_bm")]))
+        return
 
     # ── Main panel ─────────────────────────────────────────────────────────
     if data == "ap_main":
@@ -42490,24 +42645,32 @@ async def eg_market_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             await q.answer("The market has closed.", show_alert=True)
             return
         conn = _eg_db()
-        row = conn.execute("SELECT name,price,stock,effect FROM eg_market WHERE item=?", (item,)).fetchone()
+        try:
+            conn.execute("ALTER TABLE eg_market ADD COLUMN currency TEXT DEFAULT 'rr'")
+        except sqlite3.OperationalError:
+            pass
+        row = conn.execute("SELECT name,price,stock,effect,COALESCE(currency,'rr') "
+                           "FROM eg_market WHERE item=?", (item,)).fetchone()
         if not row:
             await q.answer("Unknown item.", show_alert=True)
             return
-        name, price, stock, effect = row
+        name, price, stock, effect, currency = row
+        currency = (currency or "rr").lower()
         if stock <= 0:
             await q.answer("Sold out!", show_alert=True)
             return
         prof = get_user(user.id)
-        if not prof or int(prof.get("rorupee") or 0) < price:
-            await q.answer("Not enough RoRupees.", show_alert=True)
+        _wallet = "glacier_crystals" if currency == "gc" else "rorupee"
+        if not prof or int(prof.get(_wallet) or 0) < price:
+            await q.answer("Not enough " + ("Glacier Crystals." if currency == "gc" else "RoRupees."),
+                           show_alert=True)
             return
         cur = conn.execute("UPDATE eg_market SET stock=stock-1 WHERE item=? AND stock>0", (item,))
         conn.commit()
         if cur.rowcount <= 0:
             await q.answer("Sold out!", show_alert=True)
             return
-        increment_user(user.id, rorupee=-price)
+        increment_user(user.id, **{_wallet: -price})
         if effect == "master":
             increment_user(user.id, master_ball=1)
         elif effect == "ancient":
@@ -42524,6 +42687,10 @@ async def eg_market_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             _tutor_grant(user.id, int(effect.split(":", 1)[1]), 1)
         elif effect.startswith("tm:"):
             _grant_tm(user.id, int(effect.split(":", 1)[1]), 1)
+        else:
+            _grant = _bm_parse_effect(effect)
+            if _grant:
+                _grant(user.id, 1)
         await q.answer(f"Bought {name}!")
     try:
         await q.edit_message_text(_eg_market_text(category, page),
