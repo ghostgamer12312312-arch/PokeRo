@@ -44450,8 +44450,19 @@ def _eg_clan_keyboard(user_id: int) -> InlineKeyboardMarkup:
 
 
 async def clan_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(_eg_clan_text(update.effective_user.id),
-                                    reply_markup=_eg_clan_keyboard(update.effective_user.id), parse_mode="HTML")
+    uid = update.effective_user.id
+    row = _eg_clan_of(uid)
+    img = (row[9] if row and len(row) > 9 else "") or ""
+    text = _eg_clan_text(uid)
+    kb = _eg_clan_keyboard(uid)
+    if img:
+        try:
+            await update.message.reply_photo(photo=img, caption=text[:1024],
+                                             reply_markup=kb, parse_mode="HTML")
+            return
+        except Exception:
+            pass
+    await update.message.reply_text(text, reply_markup=kb, parse_mode="HTML")
 
 
 async def createclan_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
