@@ -50391,6 +50391,9 @@ def main() -> None:
         await update.callback_query.answer()
     application.add_handler(CallbackQueryHandler(_noop_cb, pattern="^noop$"))
 
+    # ── Live Auction House ───────────────────────────────────────────────────
+    register_auction_handlers(application)
+
     # ── Anti-Bot CAPTCHA / Police Verification System ───────────────────────
     register_captcha_handlers(application)
 
@@ -50410,6 +50413,667 @@ def main() -> None:
 
     logger.info("Bot is starting...")
     application.run_polling(allowed_updates=Update.ALL_TYPES)
+
+# ══════════════════════════════════════════════════════════════════════════
+#  LIVE AUCTION HOUSE
+# ══════════════════════════════════════════════════════════════════════════
+def _ac_db():
+    conn = sqlite3.connect("ZNX.db")
+    conn.row_factory = sqlite3.Row
+    conn.execute("CREATE TABLE IF NOT EXISTS auction_sessions("
+                 "chat_id INTEGER PRIMARY KEY,title TEXT,theme TEXT DEFAULT 'Classic PokeRo League',"
+                 "entry_fee INTEGER DEFAULT 0,bid_mode TEXT DEFAULT 'public',"
+                 "allow_submissions INTEGER DEFAULT 0,status TEXT DEFAULT 'SETUP',"
+                 "current_lot INTEGER DEFAULT 0,created_at INTEGER)")
+    conn.execute("CREATE TABLE IF NOT EXISTS auction_lots("
+                 "id INTEGER PRIMARY KEY AUTOINCREMENT,chat_id INTEGER,lot_no INTEGER,"
+                 "title TEXT,description TEXT,effect TEXT,kind TEXT DEFAULT 'item',"
+                 "start_price INTEGER,min_step INTEGER,reserve_price INTEGER,buyout_price INTEGER,"
+                 "is_grand INTEGER DEFAULT 0,mystery INTEGER DEFAULT 0,seller_id INTEGER DEFAULT 0,"
+                 "status TEXT DEFAULT 'QUEUED',current_bid INTEGER DEFAULT 0,leader_id INTEGER DEFAULT 0,"
+                 "winner_id INTEGER DEFAULT 0,final_price INTEGER DEFAULT 0,total_bids INTEGER DEFAULT 0,"
+                 "ends_at INTEGER DEFAULT 0,last_bid_at INTEGER DEFAULT 0)")
+    conn.execute("CREATE TABLE IF NOT EXISTS auction_bidders("
+                 "chat_id INTEGER,user_id INTEGER,joined_at INTEGER,PRIMARY KEY(chat_id,user_id))")
+    conn.execute("CREATE TABLE IF NOT EXISTS auction_maxbids("
+                 "chat_id INTEGER,user_id INTEGER,max_amount INTEGER,PRIMARY KEY(chat_id,user_id))")
+    conn.execute("CREATE TABLE IF NOT EXISTS auction_watch("
+                 "chat_id INTEGER,lot_no INTEGER,user_id INTEGER,PRIMARY KEY(chat_id,lot_no,user_id))")
+    conn.execute("CREATE TABLE IF NOT EXISTS auction_history("
+                 "id INTEGER PRIMARY KEY AUTOINCREMENT,chat_id INTEGER,lot_no INTEGER,title TEXT,"
+                 "winner_id INTEGER,price INTEGER,seller_id INTEGER,ts INTEGER)")
+    conn.execute("CREATE TABLE IF NOT EXISTS auction_submissions("
+                 "id INTEGER PRIMARY KEY AUTOINCREMENT,chat_id INTEGER,user_id INTEGER,title TEXT,"
+                 "effect TEXT,start_price INTEGER,status TEXT DEFAULT 'PENDING',ts INTEGER)")
+    conn.commit()
+    return conn
+
+
+def _ac_amt(txt: str):
+    try:
+        t = str(txt).strip().lower().replace(",", "").replace("₹", "")
+        mult = 1
+        if t.endswith("k"):
+            mult, t = 1000, t[:-1]
+        elif t.endswith("m"):
+            mult, t = 1000000, t[:-1]
+        elif t.endswith("b"):
+            mult, t = 1000000000, t[:-1]
+        return int(float(t) * mult)
+    except Exception:
+        return None
+
+
+def _ac_admin(uid: int) -> bool:
+    return uid in ADMIN_IDS or uid in OWNER_IDS
+
+
+def _ac_session(conn, chat_id):
+    return conn.execute("SELECT * FROM auction_sessions WHERE chat_id=?", (chat_id,)).fetchone()
+
+
+def _ac_lot(conn, chat_id, lot_no):
+    return conn.execute("SELECT * FROM auction_lots WHERE chat_id=? AND lot_no=?",
+                        (chat_id, lot_no)).fetchone()
+
+
+def _ac_mask(conn, s, uid):
+    if not uid:
+        return "—"
+    if s and s["bid_mode"] == "mask":
+        try:
+            n = conn.execute("SELECT COUNT(*) FROM auction_bidders WHERE chat_id=? AND user_id<=?",
+                             (s["chat_id"], uid)).fetchone()[0]
+        except Exception:
+            n = 0
+        return f"Masked Bidder #{max(1, n):02d}"
+    try:
+        u = get_user(uid) or {}
+        return "@" + u.get("username") if u.get("username") else f"<a href='tg://user?id={uid}'>Bidder</a>"
+    except Exception:
+        return f"Bidder {uid}"
+
+
+def _ac_lot_text(s, lot, bidder_disp="—"):
+    cur = lot["current_bid"] or lot["start_price"]
+    reserve = " · Reserve: Hidden" if lot["reserve_price"] else ""
+    end = (f"\n⏳ Ends in <b>{max(0, int(lot['ends_at']) - int(time.time()))}s</b>"
+           if lot["status"] == "ACTIVE" and lot["ends_at"] else "")
+    return (
+        f"🔨 <b><u>LOT #{lot['lot_no']} — {lot['title']}</u></b>"
+        f"{' 👑 <b>GRAND PRIZE</b>' if lot['is_grand'] else ''}\n"
+        f"{lot['description'] or ''}\n\n"
+        f"💰 Start: <b>{lot['start_price']:,}</b> ₹ · Min step: <b>+{lot['min_step']:,}</b>"
+        f"{reserve}\n"
+        f"📈 Current bid: <b>{cur:,}</b> ₹ by {bidder_disp}\n"
+        f"🧮 Bids: <b>{lot['total_bids']}</b>"
+        f"{end}")
+
+
+def _ac_lot_kb(lot):
+    step = lot["min_step"]
+    rows = [[InlineKeyboardButton(f"+{step:,}", callback_data=f"aucbid:{step}"),
+             InlineKeyboardButton(f"+{step*2:,}", callback_data=f"aucbid:{step*2}"),
+             InlineKeyboardButton(f"+{step*5:,}", callback_data=f"aucbid:{step*5}")]]
+    if lot["buyout_price"]:
+        rows.append([InlineKeyboardButton(f"⚡ Buyout {lot['buyout_price']:,}", callback_data="aucbuy")])
+    return InlineKeyboardMarkup(rows)
+
+
+def _ac_deliver(uid, effect, title):
+    e = (effect or "").strip()
+    low = e.lower()
+    if low.startswith("pokemon:"):
+        parts = e.split(":")
+        try:
+            pid = int(parts[1])
+        except Exception:
+            pid = 0
+        name = parts[2] if len(parts) > 2 else "Auction Pokémon"
+        conn = sqlite3.connect("ZNX.db")
+        try:
+            conn.execute("INSERT INTO user_pokemon (user_id,pokemon_id,pokemon_name,level,nature,"
+                         "iv_hp,iv_atk,iv_def,iv_spa,iv_spd,iv_spe,moves,shiny,caught_at,special_tag,exp) "
+                         "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                         (uid, pid, name, 100, random.choice(list(NATURES.keys())),
+                          *[random.randint(26, 31) for _ in range(6)], "[]", 0,
+                          int(time.time()), "", 0))
+            conn.commit()
+        finally:
+            conn.close()
+        return True
+    grant = _bm_parse_effect(e)
+    if grant:
+        grant(uid, 1)
+        return True
+    return False
+
+
+async def _ac_broadcast(bot, chat_id, text, kb=None):
+    try:
+        await bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=kb)
+    except Exception as e:
+        logger.error(f"auction broadcast: {e}")
+
+
+async def hostauction_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not _ac_admin(user.id):
+        return
+    raw = " ".join(context.args) if context.args else ""
+    parts = [p.strip() for p in raw.split("|")]
+    title = parts[0] if parts and parts[0] else "PokeRo Luxury Auction"
+    theme = parts[1] if len(parts) > 1 and parts[1] else "Classic PokeRo League"
+    fee = _ac_amt(parts[2]) if len(parts) > 2 and parts[2] else 0
+    mode = "mask" if len(parts) > 3 and parts[3].lower().startswith("mask") else "public"
+    conn = _ac_db()
+    try:
+        conn.execute("INSERT OR REPLACE INTO auction_sessions(chat_id,title,theme,entry_fee,bid_mode,"
+                     "allow_submissions,status,current_lot,created_at) VALUES(?,?,?,?,?,0,'SETUP',0,?)",
+                     (update.effective_chat.id, title, theme, fee or 0, mode, int(time.time())))
+        conn.execute("DELETE FROM auction_lots WHERE chat_id=?", (update.effective_chat.id,))
+        conn.execute("DELETE FROM auction_bidders WHERE chat_id=?", (update.effective_chat.id,))
+        conn.execute("DELETE FROM auction_maxbids WHERE chat_id=?", (update.effective_chat.id,))
+        conn.commit()
+    finally:
+        conn.close()
+    await update.message.reply_text(
+        f"✅ Auction created: <b>{title}</b>\nTheme: {theme}\nEntry fee: {fee or 0:,} ₹\n"
+        f"Bid mode: {mode}\n\nAdd lots with /addlot, then /openauction.",
+        parse_mode="HTML")
+
+
+async def addlot_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _ac_admin(update.effective_user.id):
+        return
+    chat_id = update.effective_chat.id
+    raw = " ".join(context.args) if context.args else ""
+    parts = [p.strip() for p in raw.split("|")]
+    if len(parts) < 4:
+        await update.message.reply_text(
+            "Usage: /addlot Title | start | min_step | effect | description | reserve | buyout | grand\n"
+            "effect examples: stone:Lunar Stone, ancient:tablet, pokemon:6:Charizard, "
+            "gmaxorb:charizard, item:master_ball\n"
+            "grand = 1 for 👑 Grand Prize. reserve/buyout optional (0 = none).")
+        return
+    title, start_s, step_s = parts[0], parts[1], parts[2]
+    effect = parts[3]
+    desc = parts[4] if len(parts) > 4 else ""
+    reserve = _ac_amt(parts[5]) if len(parts) > 5 and parts[5] else 0
+    buyout = _ac_amt(parts[6]) if len(parts) > 6 and parts[6] else 0
+    grand = 1 if len(parts) > 7 and parts[7].strip() == "1" else 0
+    start, step = _ac_amt(start_s), _ac_amt(step_s)
+    if not start or not step:
+        await update.message.reply_text("❌ start and min_step must be numbers.")
+        return
+    conn = _ac_db()
+    try:
+        s = _ac_session(conn, chat_id)
+        if not s:
+            await update.message.reply_text("❌ Run /hostauction first.")
+            return
+        n = conn.execute("SELECT COALESCE(MAX(lot_no),0)+1 FROM auction_lots WHERE chat_id=?",
+                         (chat_id,)).fetchone()[0]
+        kind = "pokemon" if effect.lower().startswith("pokemon:") else "item"
+        conn.execute("INSERT INTO auction_lots(chat_id,lot_no,title,description,effect,kind,"
+                     "start_price,min_step,reserve_price,buyout_price,is_grand,mystery) "
+                     "VALUES(?,?,?,?,?,?,?,?,?,?,?,0)",
+                     (chat_id, n, title, desc, effect, kind, start, step, reserve or 0, buyout or 0, grand))
+        conn.commit()
+    finally:
+        conn.close()
+    await update.message.reply_text(f"✅ Lot #{n} queued: <b>{title}</b> at {start:,} ₹ (+{step:,}).",
+                                    parse_mode="HTML")
+
+
+async def removelot_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _ac_admin(update.effective_user.id):
+        return
+    try:
+        n = int(context.args[0])
+    except Exception:
+        await update.message.reply_text("Usage: /removelot <lot_num>")
+        return
+    conn = _ac_db()
+    try:
+        conn.execute("DELETE FROM auction_lots WHERE chat_id=? AND lot_no=? AND status='QUEUED'",
+                     (update.effective_chat.id, n))
+        conn.commit()
+    finally:
+        conn.close()
+    await update.message.reply_text(f"🗑 Removed lot #{n} (if it was still queued).")
+
+
+async def openauction_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _ac_admin(update.effective_user.id):
+        return
+    chat_id = update.effective_chat.id
+    conn = _ac_db()
+    try:
+        s = _ac_session(conn, chat_id)
+        if not s:
+            await update.message.reply_text("❌ Run /hostauction first.")
+            return
+        conn.execute("UPDATE auction_sessions SET status='OPEN' WHERE chat_id=?", (chat_id,))
+        conn.commit()
+        fee = s["entry_fee"]
+    finally:
+        conn.close()
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton(
+        f"🎟️ Join Auction{f' ({fee:,} ₹)' if fee else ' (Free)'}", callback_data="aucjoin")]])
+    await update.message.reply_text(
+        f"🎟️ <b>REGISTRATION OPEN</b> — {s['title']}\n"
+        f"Theme: {s['theme']}\nOnly registered bidders may bid. Tap to join!",
+        reply_markup=kb, parse_mode="HTML")
+
+
+async def startauction_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _ac_admin(update.effective_user.id):
+        return
+    chat_id = update.effective_chat.id
+    ok = await _ac_start_next(chat_id, context.bot)
+    if not ok:
+        await update.message.reply_text("❌ No lots queued. Use /addlot.")
+
+
+async def _ac_start_next(chat_id, bot):
+    conn = _ac_db()
+    try:
+        nxt = conn.execute("SELECT * FROM auction_lots WHERE chat_id=? AND status='QUEUED' "
+                           "ORDER BY lot_no LIMIT 1", (chat_id,)).fetchone()
+        if not nxt:
+            conn.execute("UPDATE auction_sessions SET status='ENDED' WHERE chat_id=?", (chat_id,))
+            conn.commit()
+            return False
+        now = int(time.time())
+        conn.execute("UPDATE auction_lots SET status='ACTIVE',ends_at=?,current_bid=?,"
+                     "leader_id=0,final_price=0 WHERE id=?",
+                     (now + 60, nxt["start_price"], nxt["id"]))
+        conn.execute("UPDATE auction_sessions SET status='LIVE',current_lot=? WHERE chat_id=?",
+                     (nxt["lot_no"], chat_id))
+        conn.commit()
+        lot = _ac_lot(conn, chat_id, nxt["lot_no"])
+        watchers = conn.execute("SELECT user_id FROM auction_watch WHERE chat_id=? AND lot_no=?",
+                                (chat_id, nxt["lot_no"])).fetchall()
+    finally:
+        conn.close()
+    await _ac_broadcast(bot, chat_id, _ac_lot_text(None, lot), _ac_lot_kb(lot))
+    for w in watchers:
+        try:
+            await bot.send_message(w["user_id"],
+                                   f"🔔 Your watched lot #{lot['lot_no']} is starting now!", )
+        except Exception:
+            pass
+    return True
+
+
+async def nextlot_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _ac_admin(update.effective_user.id):
+        return
+    chat_id = update.effective_chat.id
+    conn = _ac_db()
+    try:
+        s = _ac_session(conn, chat_id)
+        active = conn.execute("SELECT * FROM auction_lots WHERE chat_id=? AND status='ACTIVE'",
+                              (chat_id,)).fetchone()
+    finally:
+        conn.close()
+    if active:
+        await _ac_finalize(chat_id, context.bot, active)
+    await _ac_start_next(chat_id, context.bot)
+
+
+async def auctionjoin_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    user = update.effective_user
+    chat_id = update.effective_chat.id
+    conn = _ac_db()
+    try:
+        s = _ac_session(conn, chat_id)
+        if not s or s["status"] != "OPEN":
+            await q.answer("Registration is closed.", show_alert=True)
+            return
+        exists = conn.execute("SELECT 1 FROM auction_bidders WHERE chat_id=? AND user_id=?",
+                              (chat_id, user.id)).fetchone()
+        if exists:
+            await q.answer("You are already registered!", show_alert=True)
+            return
+        fee = int(s["entry_fee"] or 0)
+        if fee:
+            prof = get_user(user.id) or {}
+            if int(prof.get("rorupee") or 0) < fee:
+                await q.answer("Not enough RoRupees for the entry fee.", show_alert=True)
+                return
+            increment_user(user.id, rorupee=-fee)
+        conn.execute("INSERT OR IGNORE INTO auction_bidders(chat_id,user_id,joined_at) VALUES(?,?,?)",
+                     (chat_id, user.id, int(time.time())))
+        conn.commit()
+    finally:
+        conn.close()
+    await q.answer("🎟️ You're registered!", show_alert=True)
+
+
+async def _ac_place_bid(chat_id, user_id, amount, bot):
+    conn = _ac_db()
+    try:
+        s = _ac_session(conn, chat_id)
+        if not s:
+            return "No auction here."
+        if not conn.execute("SELECT 1 FROM auction_bidders WHERE chat_id=? AND user_id=?",
+                            (chat_id, user_id)).fetchone():
+            return "❌ Only registered bidders can bid. Tap 🎟️ Join first."
+        lot = conn.execute("SELECT * FROM auction_lots WHERE chat_id=? AND status='ACTIVE'",
+                           (chat_id,)).fetchone()
+        if not lot:
+            return "No lot is live."
+        cur = lot["current_bid"] or lot["start_price"]
+        floor = cur + (lot["min_step"] if lot["leader_id"] else 0)
+        if lot["leader_id"] == user_id:
+            return "❌ You are already the highest bidder."
+        if amount < floor:
+            return f"❌ Bid too low. Minimum is {floor:,} ₹."
+        if lot["buyout_price"] and amount >= lot["buyout_price"]:
+            amount = lot["buyout_price"]
+        prof = get_user(user_id) or {}
+        if int(prof.get("rorupee") or 0) < amount:
+            return f"❌ Not enough RoRupees (need {amount:,} ₹)."
+        now = int(time.time())
+        ends = lot["ends_at"] or (now + 60)
+        extended = False
+        if ends - now <= 15:
+            ends = now + 20
+            extended = True
+        conn.execute("UPDATE auction_lots SET current_bid=?,leader_id=?,total_bids=total_bids+1,"
+                     "last_bid_at=?,ends_at=? WHERE id=?", (amount, user_id, now, ends, lot["id"]))
+        conn.commit()
+        lot = _ac_lot(conn, chat_id, lot["lot_no"])
+        disp = _ac_mask(conn, s, user_id)
+        maxbids = conn.execute("SELECT user_id,max_amount FROM auction_maxbids WHERE chat_id=? AND user_id!=?",
+                               (chat_id, user_id)).fetchall()
+    finally:
+        conn.close()
+    await _ac_broadcast(bot, chat_id,
+                        f"🔨 <b>{disp}</b> bids <b>{amount:,}</b> ₹ on {lot['title']}!"
+                        + ("\n⚡ <i>ANTI-SNIPE! Timer extended.</i>" if extended else ""),
+                        _ac_lot_kb(lot))
+    if lot["buyout_price"] and amount >= lot["buyout_price"]:
+        await _ac_finalize(chat_id, bot, lot, force_sold=True)
+        return None
+    # Proxy auto-bids
+    for mb in maxbids:
+        counter = amount + lot["min_step"]
+        if counter <= mb["max_amount"] and counter < (lot["buyout_price"] or 10**18):
+            res = await _ac_place_bid(chat_id, mb["user_id"], counter, bot)
+            if res is None:
+                break
+    return None
+
+
+async def bid_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text("Usage: /bid <amount>  (e.g. /bid 2.5m)")
+        return
+    amt = _ac_amt(context.args[0])
+    if not amt:
+        await update.message.reply_text("❌ Invalid amount.")
+        return
+    err = await _ac_place_bid(update.effective_chat.id, update.effective_user.id, amt, context.bot)
+    if err:
+        await update.message.reply_text(err)
+
+
+async def auctionbid_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    try:
+        inc = int(q.data.split(":", 1)[1])
+    except Exception:
+        return
+    addr = q.message.chat_id
+    conn = _ac_db()
+    try:
+        lot = conn.execute("SELECT * FROM auction_lots WHERE chat_id=? AND status='ACTIVE'",
+                           (addr,)).fetchone()
+    finally:
+        conn.close()
+    if not lot:
+        await q.answer("No live lot.", show_alert=True)
+        return
+    amount = (lot["current_bid"] or lot["start_price"]) + inc
+    err = await _ac_place_bid(addr, update.effective_user.id, amount, context.bot)
+    if err:
+        await q.answer(err, show_alert=True)
+
+
+async def auctionbuy_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    chat_id = update.effective_chat.id
+    conn = _ac_db()
+    try:
+        lot = conn.execute("SELECT * FROM auction_lots WHERE chat_id=? AND status='ACTIVE'",
+                           (chat_id,)).fetchone()
+    finally:
+        conn.close()
+    if not lot or not lot["buyout_price"]:
+        await q.answer("No buyout available.", show_alert=True)
+        return
+    err = await _ac_place_bid(chat_id, update.effective_user.id, lot["buyout_price"], context.bot)
+    if err:
+        await q.answer(err, show_alert=True)
+
+
+async def maxbid_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text("Usage: /maxbid <amount>")
+        return
+    amt = _ac_amt(context.args[0])
+    if not amt:
+        await update.message.reply_text("❌ Invalid amount.")
+        return
+    chat_id = update.effective_chat.id
+    conn = _ac_db()
+    try:
+        if not conn.execute("SELECT 1 FROM auction_bidders WHERE chat_id=? AND user_id=?",
+                            (chat_id, update.effective_user.id)).fetchone():
+            await update.message.reply_text("❌ Join the auction first.")
+            return
+        conn.execute("INSERT OR REPLACE INTO auction_maxbids(chat_id,user_id,max_amount) VALUES(?,?,?)",
+                     (chat_id, update.effective_user.id, amt))
+        conn.commit()
+        lot = conn.execute("SELECT * FROM auction_lots WHERE chat_id=? AND status='ACTIVE'",
+                           (chat_id,)).fetchone()
+    finally:
+        conn.close()
+    await update.message.reply_text(f"🤖 Proxy max-bid set to {amt:,} ₹.")
+    if lot and lot["leader_id"] != update.effective_user.id:
+        counter = (lot["current_bid"] or lot["start_price"]) + lot["min_step"]
+        if counter <= amt:
+            await _ac_place_bid(chat_id, update.effective_user.id, counter, context.bot)
+
+
+async def mybids_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    conn = _ac_db()
+    try:
+        mb = conn.execute("SELECT max_amount FROM auction_maxbids WHERE chat_id=? AND user_id=?",
+                          (update.effective_chat.id, user.id)).fetchone()
+        won = conn.execute("SELECT title,price FROM auction_history WHERE winner_id=? ORDER BY id DESC LIMIT 10",
+                           (user.id,)).fetchall()
+    finally:
+        conn.close()
+    prof = get_user(user.id) or {}
+    lines = [f"💼 <b>Your Auction Status</b>\nWallet: <b>{int(prof.get('rorupee') or 0):,}</b> ₹",
+             f"Proxy max-bid: <b>{mb['max_amount']:,} ₹</b>" if mb else "Proxy max-bid: none"]
+    if won:
+        lines.append("\n🏆 <b>Won lots:</b>")
+        for w in won:
+            lines.append(f"• {w['title']} — {w['price']:,} ₹")
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
+async def auctionqueue_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    conn = _ac_db()
+    try:
+        lots = conn.execute("SELECT * FROM auction_lots WHERE chat_id=? ORDER BY lot_no",
+                            (update.effective_chat.id,)).fetchall()
+    finally:
+        conn.close()
+    if not lots:
+        await update.message.reply_text("No lots queued.")
+        return
+    lines = ["📋 <b><u>AUCTION QUEUE</u></b>\n"]
+    for l in lots:
+        icon = {"QUEUED": "⏳", "ACTIVE": "🔴", "SOLD": "✅", "UNSOLD": "❌"}.get(l["status"], "•")
+        lines.append(f"{icon} #{l['lot_no']} {l['title']} — {l['start_price']:,} ₹"
+                     f"{' 👑' if l['is_grand'] else ''}")
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
+async def watchlist_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text("Usage: /watchlist <lot_num>")
+        return
+    try:
+        n = int(context.args[0])
+    except Exception:
+        await update.message.reply_text("❌ Invalid lot number.")
+        return
+    conn = _ac_db()
+    try:
+        conn.execute("INSERT OR IGNORE INTO auction_watch(chat_id,lot_no,user_id) VALUES(?,?,?)",
+                     (update.effective_chat.id, n, update.effective_user.id))
+        conn.commit()
+    finally:
+        conn.close()
+    await update.message.reply_text(f"🔔 Watching lot #{n}.")
+
+
+async def submitlot_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    raw = " ".join(context.args) if context.args else ""
+    parts = [p.strip() for p in raw.split("|")]
+    if len(parts) < 3:
+        await update.message.reply_text("Usage: /submitlot Title | effect | start_price\n"
+                                        "Example: /submitlot Shiny Pikachu | pokemon:25:Pikachu | 500000")
+        return
+    title, effect = parts[0], parts[1]
+    start = _ac_amt(parts[2]) or 0
+    chat_id = update.effective_chat.id
+    conn = _ac_db()
+    try:
+        s = _ac_session(conn, chat_id)
+        if not s or not s["allow_submissions"]:
+            await update.message.reply_text("❌ Player submissions are disabled for this auction.")
+            return
+        conn.execute("INSERT INTO auction_submissions(chat_id,user_id,title,effect,start_price,ts) "
+                     "VALUES(?,?,?,?,?,?)", (chat_id, update.effective_user.id, title, effect,
+                                              start, int(time.time())))
+        conn.commit()
+    finally:
+        conn.close()
+    await update.message.reply_text("✅ Submitted for admin approval.")
+
+
+async def _ac_finalize(chat_id, bot, lot, force_sold=False):
+    conn = _ac_db()
+    try:
+        s = _ac_session(conn, chat_id)
+        leader = lot["leader_id"]
+        price = lot["current_bid"] or lot["start_price"]
+        sold = bool(leader) and (force_sold or not lot["reserve_price"] or price >= lot["reserve_price"])
+        if sold:
+            prof = get_user(leader) or {}
+            if int(prof.get("rorupee") or 0) < price:
+                sold = False
+        if sold:
+            increment_user(leader, rorupee=-price)
+            conn.execute("UPDATE auction_lots SET status='SOLD',winner_id=?,final_price=? WHERE id=?",
+                         (leader, price, lot["id"]))
+            if lot["seller_id"]:
+                increment_user(lot["seller_id"], rorupee=int(price * 0.9))
+            conn.execute("INSERT INTO auction_history(chat_id,lot_no,title,winner_id,price,seller_id,ts) "
+                         "VALUES(?,?,?,?,?,?,?)", (chat_id, lot["lot_no"], lot["title"], leader,
+                                                   price, lot["seller_id"], int(time.time())))
+            conn.execute("UPDATE auction_sessions SET status='BETWEEN' WHERE chat_id=?", (chat_id,))
+            conn.commit()
+            _ac_deliver(leader, lot["effect"], lot["title"])
+            try:
+                await bot.send_message(leader,
+                                       f"🏆 You won <b>{lot['title']}</b> for <b>{price:,}</b> ₹!",
+                                       parse_mode="HTML")
+            except Exception:
+                pass
+            conn2 = _ac_db()
+            try:
+                disp = _ac_mask(conn2, s, leader)
+            finally:
+                conn2.close()
+            await _ac_broadcast(bot, chat_id,
+                                f"🎉 <b>SOLD!!</b> {lot['title']} is sold to {disp} "
+                                f"for <b>{price:,}</b> ₹!")
+        else:
+            conn.execute("UPDATE auction_lots SET status='UNSOLD' WHERE id=?", (lot["id"],))
+            conn.execute("UPDATE auction_sessions SET status='BETWEEN' WHERE chat_id=?", (chat_id,))
+            conn.commit()
+            await _ac_broadcast(bot, chat_id,
+                                f"❌ <b>UNSOLD</b> — {lot['title']} (reserve not met).")
+    finally:
+        conn.close()
+
+
+async def _ac_tick(context: ContextTypes.DEFAULT_TYPE):
+    conn = _ac_db()
+    try:
+        rows = conn.execute("SELECT * FROM auction_lots WHERE status='ACTIVE'").fetchall()
+    finally:
+        conn.close()
+    now = int(time.time())
+    for lot in rows:
+        if lot["ends_at"] and now >= int(lot["ends_at"]):
+            await _ac_finalize(lot["chat_id"], context.bot, lot)
+
+
+async def nextlot_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    if not _ac_admin(update.effective_user.id):
+        return
+    chat_id = update.effective_chat.id
+    conn = _ac_db()
+    try:
+        active = conn.execute("SELECT * FROM auction_lots WHERE chat_id=? AND status='ACTIVE'",
+                              (chat_id,)).fetchone()
+    finally:
+        conn.close()
+    if active:
+        await _ac_finalize(chat_id, context.bot, active)
+    await _ac_start_next(chat_id, context.bot)
+
+
+def register_auction_handlers(application):
+    application.add_handler(CommandHandler("hostauction", hostauction_cmd))
+    application.add_handler(CommandHandler("addlot", addlot_cmd))
+    application.add_handler(CommandHandler("removelot", removelot_cmd))
+    application.add_handler(CommandHandler("openauction", openauction_cmd))
+    application.add_handler(CommandHandler("startauction", startauction_cmd))
+    application.add_handler(CommandHandler("nextlot", nextlot_cmd))
+    application.add_handler(CommandHandler("bid", bid_cmd))
+    application.add_handler(CommandHandler("maxbid", maxbid_cmd))
+    application.add_handler(CommandHandler("mybids", mybids_cmd))
+    application.add_handler(CommandHandler("auctionqueue", auctionqueue_cmd))
+    application.add_handler(CommandHandler("watchlist", watchlist_cmd))
+    application.add_handler(CommandHandler("submitlot", submitlot_cmd))
+    application.add_handler(CallbackQueryHandler(auctionjoin_cb, pattern="^aucjoin$"))
+    application.add_handler(CallbackQueryHandler(auctionbid_cb, pattern="^aucbid:"))
+    application.add_handler(CallbackQueryHandler(auctionbuy_cb, pattern="^aucbuy$"))
+    application.add_handler(CallbackQueryHandler(nextlot_cb, pattern="^aucnext$"))
+    try:
+        if application.job_queue:
+            application.job_queue.run_repeating(_ac_tick, interval=5, first=5)
+    except Exception as e:
+        logger.error(f"auction job_queue unavailable: {e}")
+
 
 if __name__ == "__main__":
     # Used by /git_pull's health check: running with this env var set means
