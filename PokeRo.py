@@ -50153,7 +50153,7 @@ def main() -> None:
     # Ancient & G-Max admin menu free-text/photo input (only acts when the
     # admin opened an action from ap_variants; harmless otherwise).
     application.add_handler(MessageHandler(
-        (filters.TEXT | filters.PHOTO) & ~filters.COMMAND & filters.ChatType.PRIVATE,
+        (filters.TEXT | filters.PHOTO) & ~filters.COMMAND,
         ap_action_input,
     ), group=2)
 
