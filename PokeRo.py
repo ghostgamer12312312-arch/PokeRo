@@ -3108,7 +3108,7 @@ def get_max_move(move: dict) -> dict:
     }
 
 
-def apply_dynamax(pkmn_info: dict, current_hp: int) -> tuple[dict, int]:
+def apply_dynamax(pkmn_info: dict, current_hp: int, *, gmax: bool = False) -> tuple[dict, int]:
     """Mutates a battle-side pkmn_info dict into its Dynamaxed state and
     returns (updated_info, updated_current_hp). Stores the pre-Dynamax
     stats/moves under '_pre_dynamax' so revert_dynamax() can restore them
@@ -3134,7 +3134,10 @@ def apply_dynamax(pkmn_info: dict, current_hp: int) -> tuple[dict, int]:
         "moves": pkmn_info.get("moves"),
     }
 
-    new_max_hp = max(1, int(old_max_hp * DYNAMAX_HP_MULTIPLIER))
+    # Dynamax Level 1→10 scales HP from ×1.55 to ×2.00 (Level 0 base is 1.5).
+    _dlvl = max(1, min(10, int(pkmn_info.get("dynamax_level") or 1)))
+    _hp_mult = min(2.0, 1.5 + 0.05 * _dlvl)
+    new_max_hp = max(1, int(old_max_hp * _hp_mult))
     # Scale current HP proportionally so Dynamaxing never fully heals —
     # e.g. at 50% HP before, still 50% HP (of the new, larger max) after.
     hp_fraction = (current_hp / old_max_hp) if old_max_hp > 0 else 1.0
@@ -3147,7 +3150,28 @@ def apply_dynamax(pkmn_info: dict, current_hp: int) -> tuple[dict, int]:
     pkmn_info["sp_atk"]  = int(pkmn_info.get("sp_atk", 0) * DYNAMAX_STAT_MULTIPLIER)
     pkmn_info["sp_def"]  = int(pkmn_info.get("sp_def", 0) * DYNAMAX_STAT_MULTIPLIER)
     pkmn_info["speed"]   = int(pkmn_info.get("speed", 0) * DYNAMAX_STAT_MULTIPLIER)
-    pkmn_info["moves"]   = [get_max_move(m) for m in pkmn_info.get("moves", [])]
+
+    _gkey = _gmax_species_key(pkmn_info.get("name", "")) if gmax else None
+    if _gkey:
+        # Gigantamax: only ONE signature move is upgraded; all other moves
+        # stay exactly as they are (they do NOT become Max Moves).
+        _moves, _out, _done = list(pkmn_info.get("moves", [])), [], False
+        for _m in _moves:
+            if not _done and str(_m.get("damage_class")) != "status":
+                _gm = dict(_m)
+                _gm["display_name"] = GMAX_MOVES.get(_gkey, "G-Max Move")
+                _gm["name"] = _gm["display_name"].lower().replace(" ", "-").replace("--", "-")
+                _gm["power"] = 160
+                _gm["accuracy"] = 100
+                _gm["is_gmax_move"] = True
+                _out.append(_gm)
+                _done = True
+            else:
+                _out.append(_m)
+        pkmn_info["moves"] = _out
+        pkmn_info["is_gmaxed"] = True
+    else:
+        pkmn_info["moves"] = [get_max_move(m) for m in pkmn_info.get("moves", [])]
     pkmn_info["is_dynamaxed"] = True
     pkmn_info["dynamax_turns_left"] = DYNAMAX_TURNS
 
@@ -10596,11 +10620,30 @@ async def bdynamax_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await query.answer("This Pokémon cannot Dynamax.", show_alert=True)
         return
 
-    await query.answer(f"{user_info['name']} is Dynamaxing!")
+    # Inject per-Pokémon Dynamax Level + G-Max Factor from the database.
+    _db_id = user_info.get("db_id")
+    if _db_id:
+        try:
+            _c = sqlite3.connect("ZNX.db")
+            _r = _c.execute("SELECT COALESCE(is_gmax,0), COALESCE(dynamax_level,1) "
+                            "FROM user_pokemon WHERE id=?", (_db_id,)).fetchone()
+            _c.close()
+            if _r:
+                user_info["is_gmax"] = int(_r[0] or 0)
+                user_info["dynamax_level"] = int(_r[1] or 1)
+        except Exception:
+            pass
+    _prof = get_user(user.id) or {}
+    _is_gmax = (bool(user_info.get("is_gmax"))
+                and bool(_prof.get("has_gmax_band"))
+                and bool(_gmax_species_key(user_info.get("name", ""))))
+    _verb = "Gigantamaxing" if _is_gmax else "Dynamaxing"
+
+    await query.answer(f"{user_info['name']} is {_verb}!")
 
     pkmn_name = user_info.get("name", "Pokémon")
 
-    user_info, new_hp = apply_dynamax(user_info, state["user_hp"])
+    user_info, new_hp = apply_dynamax(user_info, state["user_hp"], gmax=_is_gmax)
     state["user_info"] = user_info
     state["user_hp"] = new_hp
     state["hunt_dynamax_used"] = True
@@ -13209,6 +13252,58 @@ _GMAX_ORBS = [
     "Grimmsnarl Orb", "Alcremie Orb", "Copperajah Orb", "Duraludon Orb",
     "Rillaboom Orb", "Cinderace Orb", "Inteleon Orb", "Urshifu Orb",
 ]
+
+# Official G-Max form ids (PokeAPI official-artwork) for every G-Max species.
+GMAX_FORM_IDS = {
+    "venusaur": 10195, "charizard": 10196, "blastoise": 10197, "butterfree": 10198,
+    "pikachu": 10199, "meowth": 10200, "machamp": 10201, "gengar": 10202,
+    "kingler": 10203, "lapras": 10204, "eevee": 10205, "snorlax": 10206,
+    "garbodor": 10207, "melmetal": 10208, "rillaboom": 10209, "cinderace": 10210,
+    "inteleon": 10211, "corviknight": 10212, "orbeetle": 10213, "drednaw": 10214,
+    "coalossal": 10215, "flapple": 10216, "appletun": 10217, "sandaconda": 10218,
+    "toxtricity": 10219, "centiskorch": 10220, "hatterene": 10221,
+    "grimmsnarl": 10222, "alcremie": 10223, "copperajah": 10224,
+    "duraludon": 10225, "urshifu": 10226,
+}
+GMAX_MOVES = {
+    "venusaur": "G-Max Vine Lash", "charizard": "G-Max Wildfire",
+    "blastoise": "G-Max Cannonade", "butterfree": "G-Max Befuddle",
+    "pikachu": "G-Max Volt Crash", "meowth": "G-Max Gold Rush",
+    "machamp": "G-Max Chi Strike", "gengar": "G-Max Terror",
+    "kingler": "G-Max Foam Burst", "lapras": "G-Max Resonance",
+    "eevee": "G-Max Cuddle", "snorlax": "G-Max Replenish",
+    "garbodor": "G-Max Malodor", "melmetal": "G-Max Meltdown",
+    "rillaboom": "G-Max Drum Solo", "cinderace": "G-Max Fireball",
+    "inteleon": "G-Max Hydrosnipe", "corviknight": "G-Max Wind Rage",
+    "orbeetle": "G-Max Gravitas", "drednaw": "G-Max Stonesurge",
+    "coalossal": "G-Max Volcalith", "flapple": "G-Max Tartness",
+    "appletun": "G-Max Sweetness", "sandaconda": "G-Max Sandblast",
+    "toxtricity": "G-Max Stun Shock", "centiskorch": "G-Max Centiferno",
+    "hatterene": "G-Max Smite", "grimmsnarl": "G-Max Snooze",
+    "alcremie": "G-Max Finale", "copperajah": "G-Max Steelsurge",
+    "duraludon": "G-Max Depletion", "urshifu": "G-Max One Blow",
+}
+
+
+def _gmax_species_key(name: str) -> str | None:
+    low = (name or "").lower()
+    for sp in GMAX_FORM_IDS:
+        if sp in low:
+            return sp
+    return None
+
+
+async def _get_gmax_artwork(pkmn_name: str) -> str | None:
+    key = _gmax_species_key(pkmn_name)
+    if not key:
+        return None
+    custom = _variant_image("gmax", key)
+    if custom:
+        return custom
+    gid = GMAX_FORM_IDS.get(key)
+    if not gid:
+        return None
+    return f"https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/other/official-artwork/{gid}.png"
 
 
 def _gmax_orbs_init() -> None:
@@ -18053,6 +18148,40 @@ def _shiny_ancient_eligible(user_id: int):
     return _ancient_eligible(user_id, shiny_stage=True)
 
 
+async def ancientlist_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Show all 40 Ancient-roster species and whether the player owns the form."""
+    user = update.effective_user
+    owned = set()
+    if user:
+        conn = sqlite3.connect("ZNX.db")
+        try:
+            rows = conn.execute(
+                "SELECT pokemon_name FROM user_pokemon WHERE user_id=? "
+                "AND UPPER(COALESCE(special_tag,'')) IN ('ANCIENT','SHINYANCIENT')",
+                (user.id,)).fetchall()
+        finally:
+            conn.close()
+        owned = {_base_species(r[0]).lower() for r in rows}
+    lines = ["🏛️ <b><u>ANCIENT ROSTER (40)</u></b>\n"]
+    for i, name in enumerate(ANCIENT_ROSTER, 1):
+        mark = "✅" if name.lower() in owned else "▫️"
+        lines.append(f"{i}. {mark} Ancient {name}")
+    lines.append("\n<i>✅ = you own that Ancient. Use /ancient to Awaken a Lv.100 base form.</i>")
+    chunks, cur = [], ""
+    for ln in lines:
+        if cur and len(cur) + len(ln) + 1 > 3500:
+            chunks.append(cur)
+            cur = ln
+        else:
+            cur = (cur + "\n" + ln) if cur else ln
+    if cur:
+        chunks.append(cur)
+    for chunk in chunks:
+        target = update.message or (update.callback_query.message if update.callback_query else None)
+        if target:
+            await target.reply_text(chunk, parse_mode="HTML")
+
+
 async def shinyancient_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     if not user or not is_registered(user.id):
@@ -21335,6 +21464,7 @@ def _ap_main_keyboard() -> InlineKeyboardMarkup:
          InlineKeyboardButton("\U0001f4e2 Broadcast",        callback_data="ap_broadcast_prompt")],
         [InlineKeyboardButton("\U0001f3c6 Tournament Prizes",   callback_data="ap_tourney")],
         [InlineKeyboardButton("\U0001f381 Item Gifts (TM / Mega / Balls)", callback_data="ap_gift_items")],
+        [InlineKeyboardButton("\U0001f3db Ancient & G-Max Admin", callback_data="ap_variants")],
     ])
 
 
@@ -24215,6 +24345,112 @@ async def _ap_render_tour_rules(query, tid: int) -> None:
         parse_mode="HTML", reply_markup=kb)
 
 
+async def ap_action_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handles free-text/photo input requested from the Ancient & G-Max admin menu."""
+    action = context.user_data.get("ap_action")
+    if not action:
+        return
+    msg = update.message
+    if not msg or not _ap_is_admin(update.effective_user.id):
+        return
+    context.user_data.pop("ap_action", None)
+
+    if action in ("ap_anc_img", "ap_gmax_img"):
+        if not msg.photo and not (msg.reply_to_message and msg.reply_to_message.photo):
+            await msg.reply_text("❌ Send this as a photo (with the caption).")
+            return
+        photo_msg = msg if msg.photo else msg.reply_to_message
+        caption = (msg.caption or "").strip()
+        if not caption:
+            await msg.reply_text("❌ Missing caption. Use <pokemon> <yes|no>.")
+            return
+        parts = caption.split()
+        if action == "ap_gmax_img":
+            name = " ".join(parts)
+            kind = "gmax"
+        else:
+            shiny = parts[-1].lower() in ("yes", "shiny", "true", "1") if len(parts) > 1 else False
+            name = " ".join(parts[:-1]) if len(parts) > 1 else " ".join(parts)
+            kind = "shinyancient" if shiny else "ancient"
+        fid = photo_msg.photo[-1].file_id
+        _variant_images_init()
+        conn = sqlite3.connect("ZNX.db")
+        try:
+            conn.execute("INSERT INTO variant_images (kind,key,file_id) VALUES (?,?,?) "
+                         "ON CONFLICT(kind,key) DO UPDATE SET file_id=excluded.file_id",
+                         (kind, name, fid))
+            conn.commit()
+        finally:
+            conn.close()
+        await msg.reply_text(f"✅ Saved {kind} image for {name}.")
+        return
+
+    args = (msg.text or "").split()
+    if not args:
+        return
+    uid = int(args[0].lstrip("@")) if args[0].lstrip("-").isdigit() else 0
+    if not uid or not get_user(uid):
+        await msg.reply_text("❌ User not found/registered.")
+        return
+
+    if action == "ap_anc_give":
+        if len(args) < 3:
+            await msg.reply_text("Usage: <user_id> <tablet|starlight|prism> <qty>"); return
+        col = {"tablet": "ancient_relic_tablet", "starlight": "primordial_starlight",
+               "prism": "celestial_prism"}.get(args[1].lower())
+        if not col or not args[2].isdigit():
+            await msg.reply_text("❌ Invalid item/qty."); return
+        qty = max(1, int(args[2]))
+        increment_user(uid, **{col: qty})
+        await msg.reply_text(f"✅ Gave {qty}× {args[1]} to {uid}.")
+        return
+
+    if action == "ap_stone_give":
+        if len(args) < 3 or not args[-1].isdigit():
+            await msg.reply_text("Usage: <user_id> <stone name> <qty>"); return
+        qty = max(1, int(args[-1]))
+        raw = " ".join(args[1:-1]).strip().lower().replace("thunder stone", "thunderstorm stone").replace("rainy stone", "rain stone")
+        match = next((s for s in RARE_FORM_STONES if s.lower() == raw), None)
+        if not match:
+            await msg.reply_text("❌ Unknown stone."); return
+        conn = sqlite3.connect("ZNX.db")
+        try:
+            conn.execute("INSERT INTO user_stones (user_id, stone_name, quantity) VALUES (?,?,?) "
+                         "ON CONFLICT(user_id, stone_name) DO UPDATE SET quantity=quantity+excluded.quantity",
+                         (uid, match, qty))
+            conn.commit()
+        finally:
+            conn.close()
+        await msg.reply_text(f"✅ Gave {qty}× {match} to {uid}.")
+        return
+
+    if action == "ap_vip_grant":
+        days = int(args[1]) if len(args) > 1 and args[1].isdigit() else 30
+        p = get_user(uid) or {}
+        base = max(int(time.time()), int(p.get("vip_expires") or 0))
+        update_user(uid, vip_expires=base + max(1, days) * 86400)
+        await msg.reply_text(f"✅ Granted {days} VIP day(s) to {uid}.")
+        return
+
+    if action == "ap_vip_revoke":
+        update_user(uid, vip_expires=0)
+        await msg.reply_text(f"✅ VIP revoked for {uid}.")
+        return
+
+    if action == "ap_gmax_orb_prompt":
+        if len(args) < 3 or not args[-1].isdigit():
+            await msg.reply_text("Usage: <user_id> <orb name> <qty>"); return
+        qty = max(1, int(args[-1]))
+        name = " ".join(args[1:-1])
+        if not name.lower().endswith("orb"):
+            name += " Orb"
+        if grant_gmax_orb(uid, name, qty):
+            await msg.reply_text(f"✅ Gave {qty}× {name} to {uid}.")
+        else:
+            await msg.reply_text("❌ Unknown orb.")
+        return
+
+
 async def ap_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Master callback handler for all ap_ prefixed callbacks."""
     query = update.callback_query
@@ -24234,6 +24470,50 @@ async def ap_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await query.edit_message_text(_ap_main_text(), reply_markup=_ap_main_keyboard())
         except Exception:
             pass
+        return
+
+    # ── Ancient & G-Max admin category ─────────────────────────────────────
+    if data == "ap_variants":
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🏺 Give Ancient Item", callback_data="ap_anc_give"),
+             InlineKeyboardButton("🪨 Give Stone", callback_data="ap_stone_give")],
+            [InlineKeyboardButton("🖼 Set Ancient Image", callback_data="ap_anc_img"),
+             InlineKeyboardButton("🔥 Set G-Max Image", callback_data="ap_gmax_img")],
+            [InlineKeyboardButton("🌟 Grant VIP", callback_data="ap_vip_grant"),
+             InlineKeyboardButton("🚫 Revoke VIP", callback_data="ap_vip_revoke")],
+            [InlineKeyboardButton("🌀 Give G-Max Orb", callback_data="ap_gmax_orb_prompt")],
+            [_ap_back_btn()],
+        ])
+        await query.edit_message_text(
+            "🏛️ <b><u>ANCIENT & G-MAX ADMIN</u></b>\n\n"
+            "Manage awakening items, stones, variant images, VIP and G-Max orbs.",
+            reply_markup=kb, parse_mode="HTML")
+        return
+
+    if data in ("ap_anc_give", "ap_stone_give", "ap_vip_grant", "ap_vip_revoke", "ap_gmax_orb_prompt"):
+        context.user_data["ap_action"] = data
+        prompt = {
+            "ap_anc_give": "Send: <code>&lt;user_id&gt; &lt;tablet|starlight|prism&gt; &lt;qty&gt;</code>",
+            "ap_stone_give": "Send: <code>&lt;user_id&gt; &lt;stone name&gt; &lt;qty&gt;</code>",
+            "ap_vip_grant": "Send: <code>&lt;user_id&gt; &lt;days&gt;</code>",
+            "ap_vip_revoke": "Send: <code>&lt;user_id&gt;</code>",
+            "ap_gmax_orb_prompt": "Send: <code>&lt;user_id&gt; &lt;orb name&gt; &lt;qty&gt;</code>",
+        }[data]
+        await query.edit_message_text(
+            f"✍️ {prompt}\n\n<i>Send it as a normal message now.</i>",
+            reply_markup=InlineKeyboardMarkup([_ap_back_btn("ap_variants")]),
+            parse_mode="HTML")
+        return
+
+    if data in ("ap_anc_img", "ap_gmax_img"):
+        context.user_data["ap_action"] = data
+        how = ("Reply to the photo and send caption: <code>&lt;pokemon&gt; &lt;yes|no&gt;</code> "
+               "(yes = Shiny Ancient)" if data == "ap_anc_img"
+               else "Reply to the photo and send caption: <code>&lt;pokemon&gt;</code>")
+        await query.edit_message_text(
+            f"🖼 {how}\n\n<i>Then send the photo now.</i>",
+            reply_markup=InlineKeyboardMarkup([_ap_back_btn("ap_variants")]),
+            parse_mode="HTML")
         return
 
     # ── Winter Event controls ──────────────────────────────────────────────
@@ -24665,6 +24945,8 @@ async def ap_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
              InlineKeyboardButton("Remove Money", callback_data=f"ap_remove_money:{target_id}")],
             [InlineKeyboardButton("Give Item", callback_data=f"ap_give_item_menu:{target_id}"),
              InlineKeyboardButton("Give Pokémon", callback_data=f"ap_give_poke_prompt:{target_id}")],
+            [InlineKeyboardButton("📘 Tutor Scrolls", callback_data=f"ap_give_tutor_prompt:{target_id}"),
+             InlineKeyboardButton("🧭 HM Scrolls", callback_data=f"ap_give_hm_prompt:{target_id}")],
             [InlineKeyboardButton("Ban", callback_data=f"ap_ban_menu:{target_id}"),
              InlineKeyboardButton("Unban", callback_data=f"ap_unban:{target_id}")],
             [InlineKeyboardButton("Reset Limits", callback_data=f"ap_reset_limits:{target_id}"),
@@ -26368,24 +26650,33 @@ async def ap_message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     # ── Give tutor / HM scroll ─────────────────────────────────────────────
     if action in ("give_tutor_scroll", "give_hm_scroll"):
-        target_id = pending["target_id"]
-        is_tutor = action == "give_tutor_scroll"
-        table = TUTOR_MOVES if is_tutor else HM_MOVES
-        toks = text.strip().split()
-        if not toks:
-            await update.message.reply_text("❌ Send a move number/name and optional quantity.")
-            return
-        num = _eg_prize_move_num(toks[0], table)
-        qty = int(toks[1]) if len(toks) > 1 and toks[1].isdigit() else 1
-        if not num:
-            await update.message.reply_text("❌ Unknown move.")
-            return
-        (_tutor_grant if is_tutor else _hm_grant)(target_id, num, max(1, qty))
-        info = _ap_get_trainer_full(target_id)
-        name = info["trainer_name"] if info else str(target_id)
-        _ap_log(user.id, user.first_name or str(user.id), f"Gave {qty}x {'Tutor' if is_tutor else 'HM'} {table[num]['name']}", target_id, name)
-        ADMIN_PENDING.pop(user.id, None)
-        await update.message.reply_text(f"✅ Gave {qty}x {table[num]['name']} {'Tutor' if is_tutor else 'HM'} Scroll to {name}.")
+        try:
+            target_id = pending["target_id"]
+            is_tutor = action == "give_tutor_scroll"
+            table = TUTOR_MOVES if is_tutor else HM_MOVES
+            if is_tutor:
+                _tutor_moves_init()
+            else:
+                _hm_moves_init()
+            toks = text.strip().split()
+            if not toks:
+                await update.message.reply_text("❌ Send a move number/name and optional quantity.")
+                return
+            num = _eg_prize_move_num(toks[0], table)
+            qty = int(toks[1]) if len(toks) > 1 and toks[1].isdigit() else 1
+            if not num:
+                await update.message.reply_text("❌ Unknown move.")
+                return
+            (_tutor_grant if is_tutor else _hm_grant)(target_id, num, max(1, qty))
+            info = _ap_get_trainer_full(target_id)
+            name = info["trainer_name"] if info else str(target_id)
+            _ap_log(user.id, user.first_name or str(user.id), f"Gave {qty}x {'Tutor' if is_tutor else 'HM'} {table[num]['name']}", target_id, name)
+            ADMIN_PENDING.pop(user.id, None)
+            await update.message.reply_text(f"✅ Gave {qty}x {table[num]['name']} {'Tutor' if is_tutor else 'HM'} Scroll to {name}.")
+        except Exception as _e:
+            logger.error(f"[AP scroll] {_e}")
+            ADMIN_PENDING.pop(user.id, None)
+            await update.message.reply_text(f"❌ Scroll grant failed: {_e}")
         return
 
     # ── Give TM ────────────────────────────────────────────────────────────
@@ -49495,6 +49786,8 @@ def main() -> None:
     application.add_handler(CommandHandler("pokemon", dex_catalog_cmd))
     application.add_handler(CommandHandler("ancient", ancient_awaken_cmd))
     application.add_handler(CommandHandler("shinyancient", shinyancient_cmd))
+    application.add_handler(CommandHandler("ancientlist", ancientlist_cmd))
+    application.add_handler(CommandHandler("ancients", ancientlist_cmd))
     application.add_handler(CommandHandler("giveancientitem", giveancientitem_cmd))
     application.add_handler(CommandHandler("givestone", givestone_cmd))
     application.add_handler(CommandHandler("setancientimg", setancientimg_cmd))
@@ -49662,6 +49955,12 @@ def main() -> None:
          filters.Sticker.ALL) & ~filters.COMMAND & filters.ChatType.PRIVATE,
         ap_message_handler,
     ), group=1)
+    # Ancient & G-Max admin menu free-text/photo input (only acts when the
+    # admin opened an action from ap_variants; harmless otherwise).
+    application.add_handler(MessageHandler(
+        (filters.TEXT | filters.PHOTO) & ~filters.COMMAND & filters.ChatType.PRIVATE,
+        ap_action_input,
+    ), group=2)
 
     # ── /roban & /rounban ──────────────────────────────────────────────────
     application.add_handler(CommandHandler("roban", roban_cmd))
