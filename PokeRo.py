@@ -8950,6 +8950,15 @@ async def battle_start_callback(update: Update, context: ContextTypes.DEFAULT_TY
     user_info["special_tag"] = get_pokemon_special_tag(pokemon_db_id)
 
     user_has_dynamax_band = await _user_has_dynamax_band(user.id)
+    _prof = get_user(user.id) or {}
+    user_has_gmax_band = bool(_prof.get("has_gmax_band"))
+    try:
+        _c = sqlite3.connect("ZNX.db")
+        _r = _c.execute("SELECT COALESCE(is_gmax,0) FROM user_pokemon WHERE id=?", (pokemon_db_id,)).fetchone()
+        _c.close()
+        active_is_gmax = bool(_r and _r[0])
+    except Exception:
+        active_is_gmax = False
 
     context.user_data['battle_state'] = {
         "owner_id": user.id,
@@ -8973,6 +8982,8 @@ async def battle_start_callback(update: Update, context: ContextTypes.DEFAULT_TY
         "hunt_ball_throws": 0,          # incremented on every ball throw
         # ── Dynamax tracking ──────────────────────────────────────────────
         "user_has_dynamax_band": user_has_dynamax_band,
+        "user_has_gmax_band": user_has_gmax_band,
+        "active_is_gmax": active_is_gmax,
         "hunt_dynamax_used": False,   # one Dynamax per battle
     }
 
@@ -9039,7 +9050,10 @@ def get_battle_keyboard(user_info, user_id: int | None = None, state: dict | Non
     dynamax_used = state.get("hunt_dynamax_used", False) if state else False
     has_band = state.get("user_has_dynamax_band", False) if state else False
     if user_id and not already_dynamaxed and not dynamax_used and has_band and is_dynamax_eligible(user_info):
-        keyboard.append([InlineKeyboardButton("Dynamax", callback_data="bdynamax")])
+        _row = [InlineKeyboardButton("\U0001f534 Dmax", callback_data="bdynamax")]
+        if state and state.get("user_has_gmax_band") and state.get("active_is_gmax"):
+            _row.append(InlineKeyboardButton("\U0001f7e3 Gmax", callback_data="bdynamax"))
+        keyboard.append(_row)
 
     # ── Pokeballs button ── hidden during chapter/gym gauntlets (no catching trainers' Pokémon)
     if not (state and state.get("gauntlet")):
