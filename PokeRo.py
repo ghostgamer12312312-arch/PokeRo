@@ -24606,7 +24606,7 @@ async def ap_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
              InlineKeyboardButton("🗑 Remove Item", callback_data="ap_bm_remove")],
             [InlineKeyboardButton("📋 List Items", callback_data="ap_bm_list"),
              InlineKeyboardButton("🌙 Open 24h", callback_data="ap_bm_open")],
-            [_ap_back_btn()],
+            _ap_back_btn(),
         ])
         await query.edit_message_text(
             "🕵️ <b><u>BLACK MARKET MANAGER</u></b>\n\n"
@@ -24654,7 +24654,7 @@ async def ap_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             [InlineKeyboardButton("🌟 Grant VIP", callback_data="ap_vip_grant"),
              InlineKeyboardButton("🚫 Revoke VIP", callback_data="ap_vip_revoke")],
             [InlineKeyboardButton("🌀 Give G-Max Orb", callback_data="ap_gmax_orb_prompt")],
-            [_ap_back_btn()],
+            _ap_back_btn(),
         ])
         await query.edit_message_text(
             "🏛️ <b><u>ANCIENT & G-MAX ADMIN</u></b>\n\n"
