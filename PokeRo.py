@@ -3264,6 +3264,9 @@ async def _hunt_award_win_drops(user_id: int, trainer_name: str, bot) -> None:
     }
     async with HUNT_RARE_LOCK:
         increment_user(user_id, hunt_win_count=1)
+        # Dynamax Orb: common-ish special drop (1 in 500 wins), no broadcast.
+        if random.randint(1, 500) == 1:
+            increment_user(user_id, dynamax_orb=1)
         found = []
         for col, label, rate, emoji in HUNT_RARE_DROPS:
             if random.randint(1, rate) == 1:
