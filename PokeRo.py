@@ -50725,13 +50725,30 @@ async def _ac_start_next(chat_id, bot):
         lot = _ac_lot(conn, chat_id, nxt["lot_no"])
         watchers = conn.execute("SELECT user_id FROM auction_watch WHERE chat_id=? AND lot_no=?",
                                 (chat_id, nxt["lot_no"])).fetchall()
+        bidders = conn.execute("SELECT user_id FROM auction_bidders WHERE chat_id=?",
+                               (chat_id,)).fetchall()
     finally:
         conn.close()
     await _ac_broadcast(bot, chat_id, _ac_lot_text(None, lot), _ac_lot_kb(lot))
+    _watch_ids = {w["user_id"] for w in watchers}
+    for b in bidders:
+        try:
+            _extra = (" 🔔 <i>You are watching this lot!</i>"
+                      if b["user_id"] in _watch_ids else "")
+            await bot.send_message(
+                b["user_id"],
+                f"🔨 <b>AUCTION LIVE!</b> Lot #{lot['lot_no']} — <b>{lot['title']}</b> "
+                f"is starting now at {lot['start_price']:,} ₹.{_extra}\n"
+                f"Head to the auction group to place your bid!",
+                parse_mode="HTML")
+        except Exception:
+            pass
     for w in watchers:
+        if w["user_id"] in {b["user_id"] for b in bidders}:
+            continue
         try:
             await bot.send_message(w["user_id"],
-                                   f"🔔 Your watched lot #{lot['lot_no']} is starting now!", )
+                                   f"🔔 Your watched lot #{lot['lot_no']} is starting now!")
         except Exception:
             pass
     return True
