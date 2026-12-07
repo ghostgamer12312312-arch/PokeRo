@@ -50428,6 +50428,9 @@ def main() -> None:
 # ══════════════════════════════════════════════════════════════════════════
 #  LIVE AUCTION HOUSE
 # ══════════════════════════════════════════════════════════════════════════
+AUCTION_GROUP_ID = -1005954557561
+
+
 def _ac_db():
     conn = sqlite3.connect("ZNX.db")
     conn.row_factory = sqlite3.Row
@@ -50596,14 +50599,15 @@ async def hostauction_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     theme = parts[1] if len(parts) > 1 and parts[1] else "Classic PokeRo League"
     fee = _ac_amt(parts[2]) if len(parts) > 2 and parts[2] else 0
     mode = "mask" if len(parts) > 3 and parts[3].lower().startswith("mask") else "public"
+    chat_id = AUCTION_GROUP_ID
     conn = _ac_db()
     try:
         conn.execute("INSERT OR REPLACE INTO auction_sessions(chat_id,title,theme,entry_fee,bid_mode,"
                      "allow_submissions,status,current_lot,created_at) VALUES(?,?,?,?,?,0,'SETUP',0,?)",
-                     (update.effective_chat.id, title, theme, fee or 0, mode, int(time.time())))
-        conn.execute("DELETE FROM auction_lots WHERE chat_id=?", (update.effective_chat.id,))
-        conn.execute("DELETE FROM auction_bidders WHERE chat_id=?", (update.effective_chat.id,))
-        conn.execute("DELETE FROM auction_maxbids WHERE chat_id=?", (update.effective_chat.id,))
+                     (chat_id, title, theme, fee or 0, mode, int(time.time())))
+        conn.execute("DELETE FROM auction_lots WHERE chat_id=?", (chat_id,))
+        conn.execute("DELETE FROM auction_bidders WHERE chat_id=?", (chat_id,))
+        conn.execute("DELETE FROM auction_maxbids WHERE chat_id=?", (chat_id,))
         conn.commit()
     finally:
         conn.close()
@@ -50677,7 +50681,7 @@ async def removelot_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def openauction_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _ac_admin(update.effective_user.id):
         return
-    chat_id = update.effective_chat.id
+    chat_id = AUCTION_GROUP_ID
     conn = _ac_db()
     try:
         s = _ac_session(conn, chat_id)
@@ -50691,16 +50695,20 @@ async def openauction_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         conn.close()
     kb = InlineKeyboardMarkup([[InlineKeyboardButton(
         f"🎟️ Join Auction{f' ({fee:,} ₹)' if fee else ' (Free)'}", callback_data="aucjoin")]])
-    await update.message.reply_text(
-        f"🎟️ <b>REGISTRATION OPEN</b> — {s['title']}\n"
-        f"Theme: {s['theme']}\nOnly registered bidders may bid. Tap to join!",
-        reply_markup=kb, parse_mode="HTML")
+    _msg = (f"🎟️ <b>REGISTRATION OPEN</b> — {s['title']}\n"
+            f"Theme: {s['theme']}\nOnly registered bidders may bid. Tap to join!")
+    try:
+        await context.bot.send_message(chat_id, _msg, reply_markup=kb, parse_mode="HTML")
+        if update.effective_chat.id != chat_id:
+            await update.message.reply_text(f"✅ Registration opened in the auction group ({chat_id}).")
+    except Exception as e:
+        await update.message.reply_text(f"⚠️ Could not post to auction group: {e}")
 
 
 async def startauction_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _ac_admin(update.effective_user.id):
         return
-    chat_id = update.effective_chat.id
+    chat_id = AUCTION_GROUP_ID
     ok = await _ac_start_next(chat_id, context.bot)
     if not ok:
         await update.message.reply_text("❌ No lots queued. Use /addlot.")
@@ -50757,7 +50765,7 @@ async def _ac_start_next(chat_id, bot):
 async def nextlot_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _ac_admin(update.effective_user.id):
         return
-    chat_id = update.effective_chat.id
+    chat_id = AUCTION_GROUP_ID
     conn = _ac_db()
     try:
         s = _ac_session(conn, chat_id)
