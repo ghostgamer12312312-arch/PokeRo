@@ -51376,7 +51376,78 @@ async def rejectlot_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"🗑 Submission #{sid} rejected.")
 
 
+async def gvstone_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _ap_is_admin(update.effective_user.id):
+        await update.message.reply_text("Owner/Admin only."); return
+    args = context.args
+    if len(args) < 3 or not args[0].lstrip("-").isdigit() or not args[-1].isdigit():
+        await update.message.reply_text("Usage: /gvstone <user_id> <stone name> <qty>\n"
+                                        "e.g. /gvstone 9210980780 Lunar Stone 2"); return
+    uid = int(args[0]); qty = max(1, int(args[-1]))
+    raw = " ".join(args[1:-1]).strip().lower().replace("thunder stone", "thunderstorm stone").replace("rainy stone", "rain stone")
+    match = next((x for x in RARE_FORM_STONES if x.lower() == raw), None)
+    if not match:
+        await update.message.reply_text("❌ Unknown stone. Use: " + ", ".join(RARE_FORM_STONES)); return
+    conn = sqlite3.connect("ZNX.db")
+    try:
+        conn.execute("INSERT INTO user_stones (user_id, stone_name, quantity) VALUES (?,?,?) "
+                     "ON CONFLICT(user_id, stone_name) DO UPDATE SET quantity=quantity+excluded.quantity",
+                     (uid, match, qty)); conn.commit()
+    finally:
+        conn.close()
+    await update.message.reply_text(f"✅ Gave {qty}× {match} to {uid}.")
+
+
+async def gvanc_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _ap_is_admin(update.effective_user.id):
+        await update.message.reply_text("Owner/Admin only."); return
+    args = context.args
+    if len(args) < 3 or not args[0].lstrip("-").isdigit() or not args[-1].isdigit():
+        await update.message.reply_text("Usage: /gvanc <user_id> <tablet|starlight|prism> <qty>\n"
+                                        "e.g. /gvanc 9210980780 tablet 3"); return
+    uid = int(args[0]); qty = max(1, int(args[-1]))
+    col = {"tablet": "ancient_relic_tablet", "starlight": "primordial_starlight",
+           "prism": "celestial_prism", "celestialprism": "celestial_prism",
+           "primordial": "primordial_starlight"}.get(" ".join(args[1:-1]).lower().replace(" ", ""))
+    if not col:
+        await update.message.reply_text("❌ Use tablet / starlight / prism."); return
+    increment_user(uid, **{col: qty})
+    await update.message.reply_text(f"✅ Gave {qty}× {args[1]} to {uid}.")
+
+
+async def gvorb_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _ap_is_admin(update.effective_user.id):
+        await update.message.reply_text("Owner/Admin only."); return
+    args = context.args
+    if len(args) < 3 or not args[0].lstrip("-").isdigit() or not args[-1].isdigit():
+        await update.message.reply_text("Usage: /gvorb <user_id> <orb name> <qty>"); return
+    uid = int(args[0]); qty = max(1, int(args[-1])); name = " ".join(args[1:-1])
+    if not name.lower().endswith("orb"):
+        name += " Orb"
+    if grant_gmax_orb(uid, name, qty):
+        await update.message.reply_text(f"✅ Gave {qty}× {name} to {uid}.")
+    else:
+        await update.message.reply_text("❌ Unknown orb.")
+
+
+async def gvvip_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _ap_is_admin(update.effective_user.id):
+        await update.message.reply_text("Owner/Admin only."); return
+    args = context.args
+    if not args or not args[0].lstrip("-").isdigit():
+        await update.message.reply_text("Usage: /gvvip <user_id> [days]"); return
+    uid = int(args[0]); days = int(args[1]) if len(args) > 1 and args[1].isdigit() else 30
+    p = get_user(uid) or {}
+    base = max(int(time.time()), int(p.get("vip_expires") or 0))
+    update_user(uid, vip_expires=base + max(1, days) * 86400)
+    await update.message.reply_text(f"✅ Granted {days} VIP day(s) to {uid}.")
+
+
 def register_auction_handlers(application):
+    application.add_handler(CommandHandler("gvstone", gvstone_cmd))
+    application.add_handler(CommandHandler("gvanc", gvanc_cmd))
+    application.add_handler(CommandHandler("gvorb", gvorb_cmd))
+    application.add_handler(CommandHandler("gvvip", gvvip_cmd))
     application.add_handler(CommandHandler("hostauction", hostauction_cmd))
     application.add_handler(CommandHandler("addlot", addlot_cmd))
     application.add_handler(CommandHandler("removelot", removelot_cmd))
