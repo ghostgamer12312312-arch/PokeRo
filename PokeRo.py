@@ -17927,13 +17927,35 @@ def _variant_images_init() -> None:
 def _variant_image(kind: str, key: str) -> str | None:
     try:
         _variant_images_init()
+        try:
+            _custom_images_init()
+        except Exception:
+            pass
         conn = sqlite3.connect("ZNX.db")
         try:
             row = conn.execute("SELECT file_id FROM variant_images WHERE kind=? AND lower(key)=lower(?)",
                                (kind, key)).fetchone()
+            if row and row[0]:
+                return row[0]
+            base = _base_species(key) if isinstance(key, str) else key
+            for sc in ("pokemon", "boss", "clanboss"):
+                try:
+                    r2 = conn.execute("SELECT file_id FROM custom_images WHERE scope=? AND lower(key)=lower(?)",
+                                      (sc, base)).fetchone()
+                    if r2 and r2[0]:
+                        return r2[0]
+                except Exception:
+                    pass
+            try:
+                r3 = conn.execute("SELECT file_id FROM rarity_images WHERE lower(rarity)=lower(?)",
+                                  (kind,)).fetchone()
+                if r3 and r3[0]:
+                    return r3[0]
+            except Exception:
+                pass
         finally:
             conn.close()
-        return row[0] if row else None
+        return None
     except Exception:
         return None
 
