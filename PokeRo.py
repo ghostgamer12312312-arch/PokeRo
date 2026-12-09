@@ -50155,7 +50155,7 @@ def main() -> None:
     application.add_handler(MessageHandler(
         (filters.TEXT | filters.PHOTO) & ~filters.COMMAND,
         ap_action_input,
-    ), group=2)
+    ), group=-3)
 
     # ── /roban & /rounban ──────────────────────────────────────────────────
     application.add_handler(CommandHandler("roban", roban_cmd))
