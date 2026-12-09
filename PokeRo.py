@@ -51443,7 +51443,116 @@ async def gvvip_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"✅ Granted {days} VIP day(s) to {uid}.")
 
 
+# ── Rarity theme registry (emoji + colour + admin image) ────────────────────
+RARITY_THEMES = {
+    "Normal":          ("⚪", "#B0B0B0"),
+    "Shiny":           ("✨", "#FFD700"),
+    "Lunar":           ("🌙", "#C0C0FF"),
+    "Galactic":        ("🌌", "#6A5ACD"),
+    "Mist":            ("🌫️", "#B0C4DE"),
+    "Thunderstorm":    ("⚡", "#FFD700"),
+    "Rain":            ("🌧️", "#4682B4"),
+    "Vampiric":        ("🦸", "#8B0000"),
+    "Almian":          ("🔷", "#00CED1"),
+    "Tidal":           ("🌊", "#1E90FF"),
+    "Ancient":         ("🏛️", "#D4AF37"),
+    "Shiny Ancient":   ("👑", "#FF69B4"),
+    "G-Max":           ("🟣", "#8A2BE2"),
+    "Mega":            ("⚡", "#00BFFF"),
+}
+
+_RARITY_ALIASES = {
+    "shinyancient": "Shiny Ancient", "shiny_ancient": "Shiny Ancient",
+    "ancient": "Ancient", "gmax": "G-Max", "g-max": "G-Max", "mega": "Mega",
+    "thunder": "Thunderstorm", "thunderstorm": "Thunderstorm",
+    "rain": "Rain", "rainy": "Rain", "mist": "Mist", "lunar": "Lunar",
+    "galactic": "Galactic", "vampiric": "Vampiric", "almian": "Almian",
+    "tidal": "Tidal", "shiny": "Shiny", "normal": "Normal",
+}
+
+
+def _rarity_key(name: str):
+    n = (name or "").strip().replace(" ", "").lower()
+    if n in _RARITY_ALIASES:
+        return _RARITY_ALIASES[n]
+    for k in RARITY_THEMES:
+        if k.lower().replace(" ", "") == n:
+            return k
+    return None
+
+
+def _rarity_images_init():
+    conn = sqlite3.connect("ZNX.db")
+    try:
+        conn.execute("CREATE TABLE IF NOT EXISTS rarity_images("
+                     "rarity TEXT PRIMARY KEY,file_id TEXT,updated_at INTEGER)")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _rarity_image_get(rarity: str):
+    key = _rarity_key(rarity)
+    if not key:
+        return None
+    try:
+        _rarity_images_init()
+        conn = sqlite3.connect("ZNX.db")
+        try:
+            row = conn.execute("SELECT file_id FROM rarity_images WHERE rarity=?", (key,)).fetchone()
+        finally:
+            conn.close()
+        return row[0] if row and row[0] else None
+    except Exception:
+        return None
+
+
+def _rarity_theme(rarity: str):
+    return RARITY_THEMES.get(_rarity_key(rarity) or "", ("⚪", "#B0B0B0"))
+
+
+async def setrarityimg_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _ap_is_admin(update.effective_user.id):
+        await update.message.reply_text("Owner/Admin only."); return
+    name = " ".join(context.args).strip() if context.args else ""
+    if not name:
+        await update.message.reply_text("Usage: /setrarityimg <rarity> (reply to a photo)\n"
+                                        "Rarities: " + ", ".join(RARITY_THEMES.keys())); return
+    key = _rarity_key(name)
+    if not key:
+        await update.message.reply_text("❌ Unknown rarity. Use: " + ", ".join(RARITY_THEMES.keys())); return
+    src = update.message.reply_to_message
+    if not (src and src.photo) and not update.message.photo:
+        await update.message.reply_text("❌ Reply to a photo with /setrarityimg " + key); return
+    photo = (update.message.photo or src.photo)[-1]
+    _rarity_images_init()
+    conn = sqlite3.connect("ZNX.db")
+    try:
+        conn.execute("INSERT INTO rarity_images(rarity,file_id,updated_at) VALUES(?,?,?) "
+                     "ON CONFLICT(rarity) DO UPDATE SET file_id=excluded.file_id,updated_at=excluded.updated_at",
+                     (key, photo.file_id, int(time.time())))
+        conn.commit()
+    finally:
+        conn.close()
+    emoji, color = _rarity_theme(key)
+    await update.message.reply_text(f"✅ Saved {emoji} <b>{key}</b> image (colour {color}).",
+                                    parse_mode="HTML")
+
+
+async def raritythemes_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _ap_is_admin(update.effective_user.id):
+        await update.message.reply_text("Owner/Admin only."); return
+    lines = ["🎨 <b><u>RARITY THEMES</u></b>\n"]
+    for k, (emoji, color) in RARITY_THEMES.items():
+        has = "✅" if _rarity_image_get(k) else "—"
+        lines.append(f"{emoji} <b>{k}</b> · {color} · image {has}")
+    lines.append("\nSet an image: reply to a photo with <code>/setrarityimg &lt;rarity&gt;</code>")
+    await update.message.reply_text("\n".join(lines)[:4000], parse_mode="HTML")
+
+
 def register_auction_handlers(application):
+    application.add_handler(CommandHandler("setrarityimg", setrarityimg_cmd))
+    application.add_handler(CommandHandler("raritythemes", raritythemes_cmd))
     application.add_handler(CommandHandler("gvstone", gvstone_cmd))
     application.add_handler(CommandHandler("gvanc", gvanc_cmd))
     application.add_handler(CommandHandler("gvorb", gvorb_cmd))
