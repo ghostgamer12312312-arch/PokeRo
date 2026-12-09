@@ -51568,7 +51568,91 @@ async def raritythemes_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("\n".join(lines)[:4000], parse_mode="HTML")
 
 
+# ── Custom per-entity images (single Pokémon / bosses) ──────────────────────
+def _custom_images_init():
+    conn = sqlite3.connect("ZNX.db")
+    try:
+        conn.execute("CREATE TABLE IF NOT EXISTS custom_images("
+                     "scope TEXT,key TEXT,file_id TEXT,updated_at INTEGER,PRIMARY KEY(scope,key))")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _custom_image_get(scope: str, key: str):
+    try:
+        _custom_images_init()
+        conn = sqlite3.connect("ZNX.db")
+        try:
+            row = conn.execute("SELECT file_id FROM custom_images WHERE scope=? AND key=?",
+                               (scope, (key or "").strip().lower())).fetchone()
+        finally:
+            conn.close()
+        return row[0] if row and row[0] else None
+    except Exception:
+        return None
+
+
+async def _set_custom_image(update, context, scope: str, label: str):
+    if not _ap_is_admin(update.effective_user.id):
+        await update.message.reply_text("Owner/Admin only."); return
+    name = " ".join(context.args).strip() if context.args else ""
+    if not name:
+        await update.message.reply_text(f"Usage: reply to a photo with the command and the {label} name.")
+        return
+    src = update.message.reply_to_message
+    if not (src and src.photo) and not update.message.photo:
+        await update.message.reply_text(f"❌ Reply to a photo to set the image for {label} <b>{name}</b>.",
+                                        parse_mode="HTML"); return
+    photo = (update.message.photo or src.photo)[-1]
+    _custom_images_init()
+    conn = sqlite3.connect("ZNX.db")
+    try:
+        conn.execute("INSERT INTO custom_images(scope,key,file_id,updated_at) VALUES(?,?,?,?) "
+                     "ON CONFLICT(scope,key) DO UPDATE SET file_id=excluded.file_id,updated_at=excluded.updated_at",
+                     (scope, name.strip().lower(), photo.file_id, int(time.time())))
+        conn.commit()
+    finally:
+        conn.close()
+    await update.message.reply_text(f"✅ Saved {label} image for <b>{name}</b>.", parse_mode="HTML")
+
+
+async def setpokeimg_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _set_custom_image(update, context, "pokemon", "Pokémon")
+
+
+async def setbossimg_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _set_custom_image(update, context, "boss", "Raid/Boss")
+
+
+async def setclanbossimg_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _set_custom_image(update, context, "clanboss", "Clan Boss")
+
+
+async def listcustomimages_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _ap_is_admin(update.effective_user.id):
+        await update.message.reply_text("Owner/Admin only."); return
+    _custom_images_init()
+    conn = sqlite3.connect("ZNX.db")
+    try:
+        rows = conn.execute("SELECT scope,key FROM custom_images ORDER BY scope,key").fetchall()
+    finally:
+        conn.close()
+    if not rows:
+        await update.message.reply_text("No custom images set.\n"
+                                        "Use /setpokeimg, /setbossimg, /setclanbossimg (reply to a photo).")
+        return
+    lines = ["\U0001f5bc <b><u>CUSTOM IMAGES</u></b>\n"]
+    for scope, key in rows:
+        lines.append(f"• <b>{scope}</b>: {key}")
+    await update.message.reply_text("\n".join(lines)[:4000], parse_mode="HTML")
+
+
 def register_auction_handlers(application):
+    application.add_handler(CommandHandler("setpokeimg", setpokeimg_cmd))
+    application.add_handler(CommandHandler("setbossimg", setbossimg_cmd))
+    application.add_handler(CommandHandler("setclanbossimg", setclanbossimg_cmd))
+    application.add_handler(CommandHandler("listcustomimages", listcustomimages_cmd))
     application.add_handler(CommandHandler("setrarityimg", setrarityimg_cmd))
     application.add_handler(CommandHandler("raritythemes", raritythemes_cmd))
     application.add_handler(CommandHandler("gvstone", gvstone_cmd))
