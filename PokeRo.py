@@ -21483,6 +21483,7 @@ def _ap_main_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton("\U0001f381 Item Gifts (TM / Mega / Balls)", callback_data="ap_gift_items")],
         [InlineKeyboardButton("\U0001f3db Ancient & G-Max Admin", callback_data="ap_variants")],
         [InlineKeyboardButton("\U0001f575 Black Market Manager", callback_data="ap_bm")],
+        [InlineKeyboardButton("\U0001f3a8 Rarity Themes", callback_data="ap_rarity")],
     ])
 
 
@@ -24586,6 +24587,15 @@ async def ap_action_input(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
 
+def _rarity_themes_text() -> str:
+    lines = ["\U0001f3a8 <b><u>RARITY THEMES</u></b>\n"]
+    for k, (emoji, color) in RARITY_THEMES.items():
+        has = "\u2705" if _rarity_image_get(k) else "\u2014"
+        lines.append(f"{emoji} <b>{k}</b> · {color} · image {has}")
+    lines.append("\nSet an image: reply to a photo with <code>/setrarityimg &lt;rarity&gt;</code>")
+    return "\n".join(lines)[:4000]
+
+
 async def ap_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Master callback handler for all ap_ prefixed callbacks."""
     query = update.callback_query
@@ -24598,6 +24608,14 @@ async def ap_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     await query.answer()
+
+    # ── Rarity Themes ──────────────────────────────────────────────────────
+    if data == "ap_rarity":
+        await query.edit_message_text(
+            _rarity_themes_text(),
+            reply_markup=InlineKeyboardMarkup([_ap_back_btn()]),
+            parse_mode="HTML")
+        return
 
     # ── Black Market Manager ───────────────────────────────────────────────
     if data == "ap_bm":
