@@ -8529,18 +8529,35 @@ def get_pokemon_shiny(pkmn_db_id: int) -> bool:
 # species — so they must only be appended when that specific row/dict actually carries one.
 # Tags are shown as a plain bold label, e.g. [WINTER], without decorative emoji clutter.
 
+def _tag_rarity_emoji(tag: str) -> str:
+    t = (tag or "").strip().upper().replace("_", "").replace("-", "").replace(" ", "")
+    mapping = {
+        "SHINY": "Shiny", "LUNAR": "Lunar", "GALACTIC": "Galactic", "MIST": "Mist",
+        "THUNDER": "Thunderstorm", "THUNDERSTORM": "Thunderstorm", "RAIN": "Rain",
+        "RAINY": "Rain", "VAMPIRIC": "Vampiric", "ALMIAN": "Almian", "TIDAL": "Tidal",
+        "ANCIENT": "Ancient", "SHINYANCIENT": "Shiny Ancient", "GMAX": "G-Max",
+        "GIGANTAMAX": "G-Max", "MEGA": "Mega",
+    }
+    key = mapping.get(t)
+    if not key and t.startswith("MEGA"):
+        key = "Mega"
+    try:
+        return RARITY_THEMES.get(key, ("", ""))[0]
+    except Exception:
+        return ""
+
+
 def append_special_tag(name: str, special_tag: str, html: bool = True) -> str:
-    """Appends a Pokémon's special_tag (if any) to its display name.
-    Use html=True (default) for messages/captions sent with parse_mode="HTML" so the tag
-    renders bold as <b>[Tag]</b>. Use html=False for contexts that can't render markup
-    (inline keyboard button labels, callback-query alert popups) so the brackets show as
-    plain text instead of literal "<b>" characters."""
+    """Appends a Pokémon's special_tag (if any) to its display name, prefixed with the
+    rarity's themed emoji so each rarity has its own visual style."""
     if not special_tag:
         return name
     tag = str(special_tag).strip().upper()
+    emoji = _tag_rarity_emoji(tag)
+    prefix = f"{emoji} " if emoji and not str(name).lstrip().startswith(emoji) else ""
     if html:
-        return f"{name} <b>[{tag}]</b>"
-    return f"{name} [{tag}]"
+        return f"{prefix}{name} <b>[{tag}]</b>"
+    return f"{prefix}{name} [{tag}]"
 
 def get_pokemon_special_tag(pkmn_db_id: int) -> str:
     """Fetches a single user_pokemon row's special_tag by id. Returns '' if none/not found."""
