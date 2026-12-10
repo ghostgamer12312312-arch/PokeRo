@@ -24434,6 +24434,66 @@ def _bm_list_text() -> str:
     return "\n".join(out)
 
 
+def _bm_category_choices(cat: str):
+    if cat == "stones":
+        return [(n, f"stone:{n}") for n in RARE_FORM_STONES]
+    if cat == "ancient":
+        return [("🏛 Ancient Relic Tablet", "ancient:tablet"),
+                ("✨ Primordial Starlight", "ancient:starlight"),
+                ("💠 Celestial Prism", "ancient:prism")]
+    if cat == "orbs":
+        return [(f"🔥 G-Max Orb ({sp.title()})", f"gmaxorb:{sp}") for sp in GMAX_MOVES]
+    conn = _eg_db()
+    try:
+        rows = conn.execute("SELECT name,effect FROM eg_market WHERE category=? "
+                            "ORDER BY RANDOM() LIMIT 24", (cat,)).fetchall()
+    finally:
+        conn.close()
+    return [(n, e) for n, e in rows]
+
+
+def _bm_finalize_add(name, price, stock, effect, currency: str):
+    _bm_ensure(); _eg_init()
+    key = re.sub(r"[^a-z0-9]+", "_", (name or "item").lower()).strip("_")
+    base = max(1, int(round(int(price) / 1.5)))
+    conn = _eg_db()
+    try:
+        conn.execute("INSERT OR REPLACE INTO eg_market"
+                     "(item,name,price,stock,max_stock,effect,currency,category,base_price) "
+                     "VALUES (?,?,?,?,?,?,?,?,?)",
+                     (key, name, int(price), int(stock), int(stock), effect,
+                      currency, "ultra", base))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+async def ap_bm_wizard_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    st = context.user_data.get("bm_add")
+    if not st:
+        return
+    if not _ap_is_admin(update.effective_user.id):
+        return
+    msg = update.message
+    txt = (msg.text or "").strip().replace(",", "")
+    step = st.get("step")
+    if step == "price":
+        if not txt.isdigit():
+            await msg.reply_text("❌ Send price as a number."); return
+        st["price"] = int(txt); st["step"] = "stock"
+        await msg.reply_text("📦 Now send the <b>stock</b> amount (number).", parse_mode="HTML")
+        return
+    if step == "stock":
+        if not txt.isdigit():
+            await msg.reply_text("❌ Send stock as a number."); return
+        st["stock"] = max(1, int(txt))
+        kb = InlineKeyboardMarkup([[
+            InlineKeyboardButton("₹ RoRupees", callback_data="ap_bm_cur:rr"),
+            InlineKeyboardButton("💠 Glacier Crystals", callback_data="ap_bm_cur:gc")]])
+        await msg.reply_text("💱 Choose the currency:", reply_markup=kb)
+        return
+
+
 def _bm_parse_effect(effect: str):
     """Return a callable that grants `effect` to a user, or None."""
     e = (effect or "").strip()
@@ -24676,14 +24736,69 @@ async def ap_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             _bm_list_text()[:3900],
             reply_markup=InlineKeyboardMarkup([_ap_back_btn("ap_bm")]), parse_mode="HTML")
         return
-    if data in ("ap_bm_add", "ap_bm_remove"):
-        context.user_data["ap_action"] = data
-        prompt = ("Send: <code>Name | price | rr/gc | effect | stock</code>"
-                  if data == "ap_bm_add" else
-                  "Send the item key or exact name to remove.")
+    if data == "ap_bm_add":
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🪨 Rarity Stones", callback_data="ap_bm_cat:stones"),
+             InlineKeyboardButton("🏛 Ancient Relics", callback_data="ap_bm_cat:ancient")],
+            [InlineKeyboardButton("🔥 G-Max Orbs", callback_data="ap_bm_cat:orbs"),
+             InlineKeyboardButton("🌟 Ultra-Rare", callback_data="ap_bm_cat:ultra")],
+            [InlineKeyboardButton("💎 Rare Contraband", callback_data="ap_bm_cat:rare"),
+             InlineKeyboardButton("📘 TMs & Tutors", callback_data="ap_bm_cat:moves")],
+            [InlineKeyboardButton("✍️ Custom (paste effect)", callback_data="ap_bm_custom")],
+            _ap_back_btn("ap_bm"),
+        ])
         await query.edit_message_text(
-            f"✍️ {prompt}", reply_markup=InlineKeyboardMarkup([_ap_back_btn("ap_bm")]),
-            parse_mode="HTML")
+            "➕ <b>ADD TO BLACK MARKET</b>\n\nPick a category, then the exact item.",
+            reply_markup=kb, parse_mode="HTML")
+        return
+    if data.startswith("ap_bm_cat:"):
+        cat = data.split(":", 1)[1]
+        choices = _bm_category_choices(cat)
+        context.user_data["bm_add_choices"] = choices
+        btns = [[InlineKeyboardButton(lbl[:60], callback_data=f"ap_bm_pick:{i}")]
+                for i, (lbl, eff) in enumerate(choices[:24])]
+        btns.append([InlineKeyboardButton("✍️ Custom", callback_data="ap_bm_custom")])
+        btns.append([InlineKeyboardButton("⬅ Back", callback_data="ap_bm_add")])
+        await query.edit_message_text(
+            f"➕ <b>{_EG_MARKET_CATS.get(cat, cat.title())}</b>\n\nChoose the item to add:",
+            reply_markup=InlineKeyboardMarkup(btns), parse_mode="HTML")
+        return
+    if data.startswith("ap_bm_pick:"):
+        i = int(data.split(":", 1)[1])
+        choices = context.user_data.get("bm_add_choices") or []
+        if i >= len(choices):
+            await query.answer("Expired — reopen Add.", show_alert=True); return
+        lbl, eff = choices[i]
+        context.user_data["bm_add"] = {"name": lbl, "effect": eff, "step": "price"}
+        await query.answer()
+        await query.edit_message_text(
+            f"💶 <b>{lbl}</b>\n\nSend the <b>price</b> (number).",
+            reply_markup=InlineKeyboardMarkup([_ap_back_btn("ap_bm")]), parse_mode="HTML")
+        return
+    if data == "ap_bm_custom":
+        context.user_data["ap_action"] = "ap_bm_add"
+        await query.edit_message_text(
+            "✍️ Send: <code>Name | price | rr/gc | effect | stock</code>",
+            reply_markup=InlineKeyboardMarkup([_ap_back_btn("ap_bm")]), parse_mode="HTML")
+        return
+    if data.startswith("ap_bm_cur:"):
+        cur = data.split(":", 1)[1]
+        st = context.user_data.pop("bm_add", None)
+        if not st:
+            await query.answer("Expired.", show_alert=True); return
+        _bm_finalize_add(st.get("name"), st.get("price"), st.get("stock"),
+                         st.get("effect"), cur)
+        await query.answer("Added!")
+        await query.edit_message_text(
+            f"✅ Added <b>{st.get('name')}</b> — {st.get('price'):,} {cur.upper()} · "
+            f"stock {st.get('stock')}.",
+            reply_markup=InlineKeyboardMarkup([_ap_back_btn("ap_bm")]), parse_mode="HTML")
+        return
+    if data == "ap_bm_remove":
+        context.user_data["ap_action"] = "ap_bm_remove"
+        await query.edit_message_text(
+            "Send the item key or exact name to remove.",
+            reply_markup=InlineKeyboardMarkup([_ap_back_btn("ap_bm")]), parse_mode="HTML")
         return
     if data == "ap_bm_open":
         _eg_init()
@@ -42533,6 +42648,21 @@ def _eg_init() -> None:
                           _tm["price"] * 3, 0, 2, f"tm:{_num}", "moves"))
             conn.execute("UPDATE eg_market SET price=? WHERE item=?",
                          (_tm["price"] * 3, f"tm_{_num}"))
+    # Rarity stones — own category.
+    for _sn in RARE_FORM_STONES:
+        _sk = "stone_" + re.sub(r"[^a-z0-9]+", "_", _sn.lower()).strip("_")
+        conn.execute("INSERT OR IGNORE INTO eg_market(item,name,price,stock,max_stock,effect,category) "
+                     "VALUES(?,?,?,?,?,?,?)",
+                     (_sk, "🪨 " + _sn, _price(200000), 0, 2, "stone:" + _sn, "stones"))
+        conn.execute("UPDATE eg_market SET price=? WHERE item=?", (_price(200000), _sk))
+    # Ancient relics — own category.
+    for _ak, _al, _ab in (("tablet", "🏛 Ancient Relic Tablet", 250000),
+                          ("starlight", "✨ Primordial Starlight", 300000),
+                          ("prism", "💠 Celestial Prism", 400000)):
+        conn.execute("INSERT OR IGNORE INTO eg_market(item,name,price,stock,max_stock,effect,category) "
+                     "VALUES(?,?,?,?,?,?,?)",
+                     ("ancient_" + _ak, _al, _price(_ab), 0, 1, "ancient:" + _ak, "ancient"))
+        conn.execute("UPDATE eg_market SET price=? WHERE item=?", (_price(_ab), "ancient_" + _ak))
     conn.commit()
 
 
@@ -42598,24 +42728,34 @@ def _eg_market_open() -> bool:
 
 
 def _eg_market_reset_stock() -> None:
-    """Each spawn offers a fresh random selection: 12 items per category
-    (6 per page). Old stock is cleared so the next spawn is different."""
+    """Each spawn offers a fresh random selection across EVERY category.
+    Base price is stored so the +0.5x markup never compounds across spawns."""
     conn = _eg_db()
+    try:
+        conn.execute("ALTER TABLE eg_market ADD COLUMN base_price INTEGER")
+    except sqlite3.OperationalError:
+        pass
+    conn.execute("UPDATE eg_market SET base_price=price WHERE base_price IS NULL")
     conn.execute("UPDATE eg_market SET stock=0")
-    for cat in ("ultra", "orbs", "moves", "rare"):
+    cats = [r[0] for r in conn.execute(
+        "SELECT DISTINCT category FROM eg_market WHERE category IS NOT NULL").fetchall()]
+    for cat in cats:
         rows = conn.execute(
-            "SELECT item, max_stock FROM eg_market WHERE category=? ORDER BY RANDOM() LIMIT 12",
-            (cat,)).fetchall()
-        for item, mx in rows:
-            conn.execute("UPDATE eg_market SET stock=? WHERE item=?",
-                         (max(1, int(mx or 1)), item))
+            "SELECT item, max_stock, base_price FROM eg_market WHERE category=? "
+            "ORDER BY RANDOM() LIMIT 10", (cat,)).fetchall()
+        for item, mx, bp in rows:
+            price = int(round(float(bp or 0) * 1.5))
+            conn.execute("UPDATE eg_market SET stock=?, price=? WHERE item=?",
+                         (max(1, int(mx or 1)), price, item))
     conn.commit()
 
 
 _EG_MARKET_CATS = {
     "ultra": "🌟 Ultra-Rare Contraband",
     "orbs": "🔥 G-Max Orbs",
-    "moves": "📘 Moves Above 120 Power",
+    "stones": "🪨 Rarity Stones",
+    "ancient": "🏛 Ancient Relics",
+    "moves": "📘 TMs & Tutor Scrolls",
     "rare": "💎 Rare Contraband",
 }
 
@@ -42623,7 +42763,7 @@ _EG_MARKET_CATS = {
 _EG_MARKET_PAGE_SIZE = 6
 
 
-_BM_EXCLUSIVE_TO_AUCTION = "(effect NOT LIKE 'stone:%' AND effect NOT LIKE 'ancient:%' AND effect NOT LIKE 'gmaxorb:%' AND effect NOT LIKE 'dynamax%')"
+_BM_EXCLUSIVE_TO_AUCTION = "1=1"
 
 
 def _eg_market_page_rows(category: str, page: int = 1):
@@ -50264,6 +50404,10 @@ def main() -> None:
     # Ancient & G-Max admin menu free-text/photo input (only acts when the
     # admin opened an action from ap_variants; harmless otherwise).
     application.add_handler(MessageHandler(
+        filters.TEXT & ~filters.COMMAND,
+        ap_bm_wizard_input,
+    ), group=-2)
+    application.add_handler(MessageHandler(
         (filters.TEXT | filters.PHOTO) & ~filters.COMMAND,
         ap_action_input,
     ), group=-3)
@@ -51741,6 +51885,323 @@ async def listcustomimages_cmd(update: Update, context: ContextTypes.DEFAULT_TYP
     await update.message.reply_text("\n".join(lines)[:4000], parse_mode="HTML")
 
 
+
+# ══════════════════════════════════════════════════════════════════════════
+#  STANDALONE PANELS  —  /tourpanel  and  /auctionpanel
+# ══════════════════════════════════════════════════════════════════════════
+def _auction_panel_kb():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🏛 Host Auction", callback_data="aucp:host"),
+         InlineKeyboardButton("➕ Add Lot", callback_data="aucp:addlot")],
+        [InlineKeyboardButton("🎟 Open Registration", callback_data="aucp:open")],
+        [InlineKeyboardButton("▶ Start", callback_data="aucp:start"),
+         InlineKeyboardButton("⏭ Next Lot", callback_data="aucp:next")],
+        [InlineKeyboardButton("⏸ Pause", callback_data="aucp:pause"),
+         InlineKeyboardButton("⏵ Resume", callback_data="aucp:resume")],
+        [InlineKeyboardButton("⏱ Extend Timer", callback_data="aucp:extend"),
+         InlineKeyboardButton("📋 Queue", callback_data="aucp:queue")],
+        [InlineKeyboardButton("⏹ End Auction", callback_data="aucp:end"),
+         InlineKeyboardButton("🔄 Refresh", callback_data="aucp:home")],
+    ])
+
+
+def _auction_panel_text(conn, chat_id) -> str:
+    sess = _ac_session(conn, chat_id)
+    if not sess:
+        return ("🏛 <b><u>AUCTION PANEL</u></b>\n\n"
+                "No auction yet. Tap <b>🏛 Host Auction</b> to create one.\n"
+                f"<i>Hosting in the auction group: <code>{chat_id}</code></i>")
+    lot = conn.execute("SELECT * FROM auction_lots WHERE chat_id=? AND status='ACTIVE'",
+                       (chat_id,)).fetchone()
+    n = conn.execute("SELECT COUNT(*) FROM auction_lots WHERE chat_id=? AND status='QUEUED'",
+                     (chat_id,)).fetchone()[0]
+    lines = [f"🏛 <b><u>{sess['title']}</u></b>",
+             f"Theme: {sess['theme']} · Mode: {sess['bid_mode']} · Fee: {int(sess['entry_fee'] or 0):,} ₹",
+             f"Status: <b>{sess['status']}</b> · Queued lots: <b>{n}</b>"]
+    if lot:
+        lines.append(f"\n🔨 Live: <b>{lot['title']}</b> — {int(lot['current_bid'] or lot['start_price']):,} ₹ "
+                     f"· ends in {max(0, int(lot['ends_at'] or 0) - int(time.time()))}s")
+    lines.append(f"\nGroup: <code>{chat_id}</code>")
+    return "\n".join(lines)
+
+
+async def auctionpanel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _ac_admin(update.effective_user.id):
+        await update.message.reply_text("Owner/Admin only."); return
+    conn = _ac_db()
+    try:
+        text = _auction_panel_text(conn, AUCTION_GROUP_ID)
+    finally:
+        conn.close()
+    await update.message.reply_text(text, reply_markup=_auction_panel_kb(), parse_mode="HTML")
+
+
+async def _ac_render_panel(q, chat_id):
+    conn = _ac_db()
+    try:
+        text = _auction_panel_text(conn, chat_id)
+    finally:
+        conn.close()
+    try:
+        await q.edit_message_text(text, reply_markup=_auction_panel_kb(), parse_mode="HTML")
+    except Exception:
+        pass
+
+
+async def aucp_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not _ac_admin(q.from_user.id):
+        await q.answer("Admins only.", show_alert=True); return
+    await q.answer()
+    act = q.data.split(":", 1)[1]
+    chat_id = AUCTION_GROUP_ID
+
+    if act == "home":
+        await _ac_render_panel(q, chat_id); return
+
+    if act in ("host", "addlot", "extend"):
+        context.user_data["auc_action"] = act
+        how = {
+            "host": "Send: <code>Title | Theme | entry_fee | public|mask</code>\n"
+                    "Example: <code>Galactic Auction | Galactic Cosmic Vault | 50000 | mask</code>",
+            "addlot": "Send: <code>Title | start | min_step | effect | desc | reserve | buyout | grand</code>\n"
+                      "effect: <code>stone:Lunar Stone</code>, <code>ancient:tablet</code>, "
+                      "<code>gmaxorb:charizard</code>, <code>pokemon:6:Charizard</code>, <code>item:master_ball</code>",
+            "extend": "Send seconds to add to the live lot timer, e.g. <code>30</code>",
+        }[act]
+        await q.edit_message_text(f"✍️ <b>{act.title()}</b>\n\n{how}",
+                                  reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅ Back", callback_data="aucp:home")]]),
+                                  parse_mode="HTML")
+        return
+
+    conn = _ac_db()
+    try:
+        sess = _ac_session(conn, chat_id)
+    finally:
+        conn.close()
+
+    if act == "open":
+        if not sess:
+            await q.answer("Host an auction first.", show_alert=True); return
+        conn = _ac_db()
+        try:
+            conn.execute("UPDATE auction_sessions SET status='OPEN' WHERE chat_id=?", (chat_id,))
+            conn.commit()
+        finally:
+            conn.close()
+        fee = int(sess["entry_fee"] or 0)
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton(
+            f"🎟️ Join Auction{f' ({fee:,} ₹)' if fee else ' (Free)'}", callback_data="aucjoin")]])
+        try:
+            await context.bot.send_message(chat_id,
+                f"🎟️ <b>REGISTRATION OPEN</b> — {sess['title']}\nTheme: {sess['theme']}\n"
+                f"Only registered bidders may bid. Tap to join!",
+                reply_markup=kb, parse_mode="HTML")
+        except Exception as e:
+            await q.answer(f"Could not post to group: {e}", show_alert=True)
+        await _ac_render_panel(q, chat_id); return
+
+    if act == "start":
+        await _ac_start_next(chat_id, context.bot)
+        await _ac_render_panel(q, chat_id); return
+
+    if act == "next":
+        conn = _ac_db()
+        try:
+            active = conn.execute("SELECT * FROM auction_lots WHERE chat_id=? AND status='ACTIVE'",
+                                  (chat_id,)).fetchone()
+        finally:
+            conn.close()
+        if active:
+            await _ac_finalize(chat_id, context.bot, active)
+        await _ac_start_next(chat_id, context.bot)
+        await _ac_render_panel(q, chat_id); return
+
+    if act in ("pause", "resume"):
+        conn = _ac_db()
+        try:
+            lot = conn.execute("SELECT * FROM auction_lots WHERE chat_id=? AND status='ACTIVE'",
+                               (chat_id,)).fetchone()
+            if act == "pause":
+                if lot:
+                    left = max(0, int(lot["ends_at"] or 0) - int(time.time()))
+                    conn.execute("UPDATE auction_lots SET paused_left=?,ends_at=0 WHERE id=?", (left, lot["id"]))
+                conn.execute("UPDATE auction_sessions SET status='PAUSED' WHERE chat_id=?", (chat_id,))
+            else:
+                if lot:
+                    conn.execute("UPDATE auction_lots SET ends_at=? WHERE id=?",
+                                 (int(time.time()) + int(lot["paused_left"] or 30), lot["id"]))
+                conn.execute("UPDATE auction_sessions SET status='LIVE' WHERE chat_id=?", (chat_id,))
+            conn.commit()
+        finally:
+            conn.close()
+        await _ac_render_panel(q, chat_id); return
+
+    if act == "queue":
+        conn = _ac_db()
+        try:
+            lots = conn.execute("SELECT * FROM auction_lots WHERE chat_id=? ORDER BY lot_no",
+                                (chat_id,)).fetchall()
+        finally:
+            conn.close()
+        if not lots:
+            await q.answer("No lots queued.", show_alert=True); return
+        lines = ["📋 <b><u>AUCTION QUEUE</u></b>\n"]
+        for l in lots:
+            icon = {"QUEUED": "⏳", "ACTIVE": "🔴", "SOLD": "✅", "UNSOLD": "❌"}.get(l["status"], "•")
+            lines.append(f"{icon} #{l['lot_no']} {l['title']} — {int(l['start_price']):,} ₹"
+                         f"{' 👑' if l['is_grand'] else ''}")
+        await q.edit_message_text("\n".join(lines)[:4000],
+                                  reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅ Back", callback_data="aucp:home")]]),
+                                  parse_mode="HTML"); return
+
+    if act == "end":
+        conn = _ac_db()
+        try:
+            active = conn.execute("SELECT * FROM auction_lots WHERE chat_id=? AND status='ACTIVE'",
+                                  (chat_id,)).fetchone()
+        finally:
+            conn.close()
+        if active:
+            await _ac_finalize(chat_id, context.bot, active)
+        conn = _ac_db()
+        try:
+            conn.execute("UPDATE auction_sessions SET status='ENDED' WHERE chat_id=?", (chat_id,))
+            conn.commit()
+            hist = conn.execute("SELECT * FROM auction_history WHERE chat_id=? ORDER BY id",
+                                (chat_id,)).fetchall()
+        finally:
+            conn.close()
+        total = sum(h["price"] for h in hist) if hist else 0
+        lines = ["🏛 <b><u>AUCTION LEDGER</u></b>",
+                 f"Lots sold: <b>{len(hist)}</b> · Total: <b>{total:,}</b> ₹"]
+        for h in hist[:30]:
+            lines.append(f"• #{h['lot_no']} {h['title']} → {h['winner_id']} ({h['price']:,} ₹)")
+        await q.edit_message_text("\n".join(lines)[:4000],
+                                  reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅ Back", callback_data="aucp:home")]]),
+                                  parse_mode="HTML"); return
+
+
+async def auction_action_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    act = context.user_data.get("auc_action")
+    if not act:
+        return
+    if not _ac_admin(update.effective_user.id):
+        return
+    msg = update.message
+    context.user_data.pop("auc_action", None)
+    chat_id = AUCTION_GROUP_ID
+    text = (msg.text or "").strip()
+
+    if act == "host":
+        parts = [p.strip() for p in text.split("|")]
+        if len(parts) < 1 or not parts[0]:
+            await msg.reply_text("❌ Send: Title | Theme | fee | public|mask"); return
+        title = parts[0]
+        theme = parts[1] if len(parts) > 1 and parts[1] else "Classic PokeRo League"
+        fee = _ac_amt(parts[2]) if len(parts) > 2 and parts[2] else 0
+        mode = "mask" if len(parts) > 3 and parts[3].lower().startswith("mask") else "public"
+        conn = _ac_db()
+        try:
+            conn.execute("INSERT OR REPLACE INTO auction_sessions(chat_id,title,theme,entry_fee,bid_mode,"
+                         "allow_submissions,status,current_lot,created_at) VALUES(?,?,?,?,?,0,'SETUP',0,?)",
+                         (chat_id, title, theme, fee or 0, mode, int(time.time())))
+            conn.execute("DELETE FROM auction_lots WHERE chat_id=?", (chat_id,))
+            conn.execute("DELETE FROM auction_bidders WHERE chat_id=?", (chat_id,))
+            conn.commit()
+        finally:
+            conn.close()
+        await msg.reply_text(f"✅ Auction created in group <code>{chat_id}</code>.\n"
+                             f"Add lots with the panel, then Open Registration.",
+                             reply_markup=_auction_panel_kb(), parse_mode="HTML")
+        return
+
+    if act == "addlot":
+        parts = [p.strip() for p in text.split("|")]
+        if len(parts) < 4:
+            await msg.reply_text("❌ Title | start | min_step | effect | desc | reserve | buyout | grand"); return
+        title, start_s, step_s, effect = parts[0], parts[1], parts[2], parts[3]
+        desc = parts[4] if len(parts) > 4 else ""
+        reserve = _ac_amt(parts[5]) if len(parts) > 5 and parts[5] else 0
+        buyout = _ac_amt(parts[6]) if len(parts) > 6 and parts[6] else 0
+        grand = 1 if len(parts) > 7 and parts[7].strip() == "1" else 0
+        start, step = _ac_amt(start_s), _ac_amt(step_s)
+        if not start or not step:
+            await msg.reply_text("❌ start and min_step must be numbers."); return
+        conn = _ac_db()
+        try:
+            if not _ac_session(conn, chat_id):
+                await msg.reply_text("❌ Host an auction first."); return
+            n = conn.execute("SELECT COALESCE(MAX(lot_no),0)+1 FROM auction_lots WHERE chat_id=?",
+                             (chat_id,)).fetchone()[0]
+            kind = "pokemon" if effect.lower().startswith("pokemon:") else "item"
+            conn.execute("INSERT INTO auction_lots(chat_id,lot_no,title,description,effect,kind,"
+                         "start_price,min_step,reserve_price,buyout_price,is_grand,mystery) "
+                         "VALUES(?,?,?,?,?,?,?,?,?,?,?,0)",
+                         (chat_id, n, title, desc, effect, kind, start, step, reserve or 0, buyout or 0, grand))
+            conn.commit()
+        finally:
+            conn.close()
+        await msg.reply_text(f"✅ Lot #{n} queued: <b>{title}</b> at {start:,} ₹ (+{step:,}).",
+                             reply_markup=_auction_panel_kb(), parse_mode="HTML")
+        return
+
+    if act == "extend":
+        try:
+            secs = int(text)
+        except Exception:
+            await msg.reply_text("❌ Send a number of seconds."); return
+        conn = _ac_db()
+        try:
+            lot = conn.execute("SELECT * FROM auction_lots WHERE chat_id=? AND status='ACTIVE'",
+                               (chat_id,)).fetchone()
+            if lot:
+                conn.execute("UPDATE auction_lots SET ends_at=? WHERE id=?",
+                             (int(lot["ends_at"] or time.time()) + secs, lot["id"]))
+                conn.commit()
+        finally:
+            conn.close()
+        await msg.reply_text(f"⏱ Added {secs}s to the live lot.", reply_markup=_auction_panel_kb())
+        return
+
+
+async def tourpanel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _ap_is_admin(update.effective_user.id):
+        await update.message.reply_text("Owner/Admin only."); return
+    row = _eg_current_tourney()
+    kb_rows = [
+        [InlineKeyboardButton("🏁 Host Tournament", callback_data="ap_tp_host")],
+        [InlineKeyboardButton("💰 Rupees", callback_data="ap_tp_prompt:rupees"),
+         InlineKeyboardButton("💠 Crystals", callback_data="ap_tp_prompt:crystals")],
+        [InlineKeyboardButton("🔴 Balls", callback_data="ap_tp_prompt:balls"),
+         InlineKeyboardButton("📀 TMs", callback_data="ap_tp_prompt:tms")],
+        [InlineKeyboardButton("💎 Mega Stones", callback_data="ap_tp_prompt:megas"),
+         InlineKeyboardButton("🐾 Pokémon", callback_data="ap_tp_prompt:pokemon")],
+        [InlineKeyboardButton("🎁 Items", callback_data="ap_tp_prompt:items"),
+         InlineKeyboardButton("✨ Sprays", callback_data="ap_tp_prompt:sprays")],
+        [InlineKeyboardButton("📘 Tutors", callback_data="ap_tp_prompt:tutors"),
+         InlineKeyboardButton("🧭 HMs", callback_data="ap_tp_prompt:hms")],
+        [InlineKeyboardButton("🏛 Ancient Items", callback_data="ap_tp_prompt:ancients"),
+         InlineKeyboardButton("🪨 Rarity Stones", callback_data="ap_tp_prompt:stones")],
+        [InlineKeyboardButton("📜 Team Rules / Duplicates", callback_data="ap_tp_rules")],
+        [InlineKeyboardButton("▶ Start", callback_data="ap_tp_start"),
+         InlineKeyboardButton("⏹ End", callback_data="ap_tp_end")],
+        [InlineKeyboardButton("🗑 Clear Prize Pool", callback_data="ap_tp_clear")],
+    ]
+    kb = InlineKeyboardMarkup(kb_rows)
+    if not row or row[2] not in ("registering", "active"):
+        await update.message.reply_text(
+            "🏆 <b><u>TOURNAMENT PANEL</u></b>\n\nNo open tournament.\n"
+            "Tap <b>🏁 Host Tournament</b> to create one.",
+            reply_markup=kb, parse_mode="HTML")
+        return
+    cfg = _eg_tourney_prize_cfg(row[10])
+    await update.message.reply_text(
+        f"🏆 <b>{row[1]} — TOURNAMENT PANEL</b>\n\n{_eg_prize_summary(cfg, row[5])}\n\n"
+        "Add any prize (balls, Pokémon, items, Ancient items, stones) then Start.",
+        reply_markup=kb, parse_mode="HTML")
+
+
 def register_auction_handlers(application):
     application.add_handler(CommandHandler("setpokeimg", setpokeimg_cmd))
     application.add_handler(CommandHandler("setbossimg", setbossimg_cmd))
@@ -51752,6 +52213,11 @@ def register_auction_handlers(application):
     application.add_handler(CommandHandler("gvanc", gvanc_cmd))
     application.add_handler(CommandHandler("gvorb", gvorb_cmd))
     application.add_handler(CommandHandler("gvvip", gvvip_cmd))
+    application.add_handler(CommandHandler("auctionpanel", auctionpanel_cmd))
+    application.add_handler(CommandHandler("tourpanel", tourpanel_cmd))
+    application.add_handler(CallbackQueryHandler(aucp_callback, pattern="^aucp:"))
+    application.add_handler(MessageHandler(
+        (filters.TEXT) & ~filters.COMMAND, auction_action_input), group=-4)
     application.add_handler(CommandHandler("hostauction", hostauction_cmd))
     application.add_handler(CommandHandler("addlot", addlot_cmd))
     application.add_handler(CommandHandler("removelot", removelot_cmd))
