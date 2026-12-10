@@ -47575,6 +47575,10 @@ async def eg_tourney_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
         if int(p.get("rorupee") or 0) < int(fee):
             await q.answer("Not enough RoRupees for the entry fee.", show_alert=True)
             return
+        _rules_ok, _rules_why = await _tour_validate_rules(tid, [q.from_user.id])
+        if not _rules_ok:
+            await q.answer("\u274c " + _rules_why, show_alert=True)
+            return
         if int(fee) > 0:
             increment_user(q.from_user.id, rorupee=-int(fee))
             paid_ids.append(q.from_user.id)
