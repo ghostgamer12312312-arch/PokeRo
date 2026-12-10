@@ -25675,6 +25675,8 @@ async def ap_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
              InlineKeyboardButton("🐾 Pokémon", callback_data="ap_tp_prompt:pokemon")],
             [InlineKeyboardButton("🎁 Items", callback_data="ap_tp_prompt:items"),
              InlineKeyboardButton("✨ Sprays", callback_data="ap_tp_prompt:sprays")],
+            [InlineKeyboardButton("🏛 Ancient Items", callback_data="ap_tp_prompt:ancients"),
+             InlineKeyboardButton("🪨 Rarity Stones", callback_data="ap_tp_prompt:stones")],
             [InlineKeyboardButton("📘 Tutor Moves", callback_data="ap_tp_prompt:tutors"),
              InlineKeyboardButton("🧭 HMs", callback_data="ap_tp_prompt:hms")],
             [InlineKeyboardButton("▶ Start Tournament", callback_data="ap_tp_start"),
@@ -25795,6 +25797,8 @@ async def ap_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             "sprays": "Send quantity, e.g. <code>5</code>",
             "tutors": "Send <code>random 3</code> or a move name/number, e.g. <code>13 2</code> or <code>Outrage 1</code>",
             "hms": "Send <code>random 2</code> or an HM name/number, e.g. <code>3 1</code> or <code>Surf 1</code>",
+            "ancients": "Send e.g. <code>tablet 3 starlight 2 prism 1</code>",
+            "stones": "Send e.g. <code>Lunar Stone 2 Galactic Stone 1</code>",
         }
         ADMIN_PENDING[user.id] = {"action": "tourney_prize", "kind": kind}
         await query.edit_message_text(
@@ -26555,7 +26559,33 @@ async def ap_message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
             await update.message.reply_text("❌ No open tournament. Host one with /hosttourney first.")
             return
         cfg = _eg_tourney_prize_cfg(row[10])
-        ok, msg = _eg_add_prize_from_text(cfg, pending.get("kind", ""), text)
+        _kind = pending.get("kind", "")
+        if _kind in ("ancients", "stones"):
+            if _kind == "ancients":
+                toks = text.split(); added = {}
+                for i in range(0, len(toks) - 1, 2):
+                    k = toks[i].lower(); q = toks[i + 1]
+                    if k in ("tablet", "starlight", "prism") and q.isdigit() and int(q) > 0:
+                        d = cfg.setdefault("ancients", {}); d[k] = d.get(k, 0) + int(q); added[k] = added.get(k, 0) + int(q)
+                if not added:
+                    await update.message.reply_text("❌ Use like: <code>tablet 3 starlight 2 prism 1</code>", parse_mode="HTML"); return
+                msg = "Ancient items: " + ", ".join(f"{k}×{v}" for k, v in added.items())
+            else:
+                import re as _re
+                added = {}
+                for nm, q in _re.findall(r"([A-Za-z][A-Za-z ]*?)\s+(\d+)", text.strip()):
+                    canon = next((x for x in RARE_FORM_STONES if x.lower() == nm.strip().lower()), None)
+                    if canon and int(q) > 0:
+                        d = cfg.setdefault("stones", {}); d[canon] = d.get(canon, 0) + int(q); added[canon] = added.get(canon, 0) + int(q)
+                if not added:
+                    await update.message.reply_text("❌ Use e.g. <code>Lunar Stone 2 Galactic Stone 1</code>", parse_mode="HTML"); return
+                msg = "Stones: " + ", ".join(f"{k}×{v}" for k, v in added.items())
+            _eg_save_tourney_prize(row[0], cfg)
+            ADMIN_PENDING.pop(user.id, None)
+            await update.message.reply_text(f"✅ {msg}\n\n{_eg_prize_summary(cfg, row[5])}", parse_mode="HTML",
+                                            reply_markup=InlineKeyboardMarkup([_ap_back_btn("ap_tourney")]))
+            return
+        ok, msg = _eg_add_prize_from_text(cfg, _kind, text)
         if not ok:
             await update.message.reply_text(f"❌ {msg}")
             return
@@ -45711,6 +45741,23 @@ async def _eg_grant_tourney_prize(user_id: int, cfg: dict) -> str:
         inc = int(cfg.get("crystals", 0))
         increment_user(user_id, glacier_crystals=inc)
         lines.append(f"💠 {inc:,} Crystals")
+    for _k, _q in (cfg.get("ancients") or {}).items():
+        _col = {"tablet": "ancient_relic_tablet", "starlight": "primordial_starlight",
+                "prism": "celestial_prism"}.get(_k)
+        if _col and int(_q) > 0:
+            increment_user(user_id, **{_col: int(_q)})
+            lines.append(f"🏛 {_k} ×{int(_q)}")
+    for _nm, _q in (cfg.get("stones") or {}).items():
+        if int(_q) > 0:
+            try:
+                _c = sqlite3.connect("ZNX.db")
+                _c.execute("INSERT INTO user_stones (user_id, stone_name, quantity) VALUES (?,?,?) "
+                           "ON CONFLICT(user_id, stone_name) DO UPDATE SET quantity=quantity+excluded.quantity",
+                           (user_id, _nm, int(_q)))
+                _c.commit(); _c.close()
+                lines.append(f"🪨 {_nm} ×{int(_q)}")
+            except Exception:
+                pass
     for col, qty in (cfg.get("balls") or {}).items():
         qty = int(qty)
         if qty > 0:
