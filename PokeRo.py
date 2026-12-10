@@ -42623,16 +42623,19 @@ _EG_MARKET_CATS = {
 _EG_MARKET_PAGE_SIZE = 6
 
 
+_BM_EXCLUSIVE_TO_AUCTION = "(effect NOT LIKE 'stone:%' AND effect NOT LIKE 'ancient:%' AND effect NOT LIKE 'gmaxorb:%' AND effect NOT LIKE 'dynamax%')"
+
+
 def _eg_market_page_rows(category: str, page: int = 1):
     conn = _eg_db()
     total = int(conn.execute(
-        "SELECT COUNT(*) FROM eg_market WHERE category=? AND stock>0",
+        "SELECT COUNT(*) FROM eg_market WHERE category=? AND stock>0 AND " + _BM_EXCLUSIVE_TO_AUCTION,
         (category,)).fetchone()[0] or 0)
     pages = max(1, (total + _EG_MARKET_PAGE_SIZE - 1) // _EG_MARKET_PAGE_SIZE)
     page = max(1, min(int(page or 1), pages))
     rows = conn.execute(
         "SELECT item,name,price,stock,max_stock FROM eg_market "
-        "WHERE category=? AND stock>0 ORDER BY price LIMIT ? OFFSET ?",
+        "WHERE category=? AND stock>0 AND " + _BM_EXCLUSIVE_TO_AUCTION + " ORDER BY price LIMIT ? OFFSET ?",
         (category, _EG_MARKET_PAGE_SIZE,
          (page - 1) * _EG_MARKET_PAGE_SIZE)).fetchall()
     return rows, page, pages, total
@@ -42649,7 +42652,7 @@ def _eg_market_text(category: str = "", page: int = 1) -> str:
     if not category:
         lines.append("<b>Choose a category:</b>")
         for key, label in _EG_MARKET_CATS.items():
-            n = conn.execute("SELECT COUNT(*) FROM eg_market WHERE category=? AND stock>0", (key,)).fetchone()[0]
+            n = conn.execute("SELECT COUNT(*) FROM eg_market WHERE category=? AND stock>0 AND " + _BM_EXCLUSIVE_TO_AUCTION, (key,)).fetchone()[0]
             lines.append(f"{label} — <b>{n}</b> item(s) in stock")
         lines.append("\n<i>Every spawn rotates in a fresh selection of 12 items per category, "
                      "shown 6 per page.</i>")
@@ -42754,7 +42757,7 @@ async def eg_market_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         except sqlite3.OperationalError:
             pass
         row = conn.execute("SELECT name,price,stock,effect,COALESCE(currency,'rr') "
-                           "FROM eg_market WHERE item=?", (item,)).fetchone()
+                           "FROM eg_market WHERE item=? AND " + _BM_EXCLUSIVE_TO_AUCTION, (item,)).fetchone()
         if not row:
             await q.answer("Unknown item.", show_alert=True)
             return
