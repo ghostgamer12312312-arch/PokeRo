@@ -6436,6 +6436,82 @@ async def shinyorb_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         parse_mode="HTML")
 
 
+async def simpleshiny_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/simpleshiny <pokemon|id> — Basic Shiny Serum. Works only on plain Pokémon:
+    no Legendary/Mythical, no special/rarity/Winter/Ancient forms."""
+    user = update.effective_user
+    if get_user(user.id) is None:
+        await update.message.reply_text("❌ Register first with /start.")
+        return
+    if not context.args:
+        await update.message.reply_text(
+            "Usage: <code>/simpleshiny &lt;pokemon name or PC id&gt;</code>\n"
+            "🧪 Basic Shiny Serum works only on <b>plain</b> Pokémon — "
+            "not Legendary/Mythical, not specials, not any rarity form, not Winter, not Ancient.\n"
+            "For those use /shinyorb (any) or /shinyancient (Ancient).",
+            parse_mode="HTML")
+        return
+    raw = " ".join(context.args).strip()
+    conn = sqlite3.connect("ZNX.db")
+    cur = conn.cursor()
+    if raw.isdigit():
+        cur.execute("SELECT id,pokemon_name,COALESCE(nickname,''),COALESCE(shiny,0),COALESCE(special_tag,'') "
+                    "FROM user_pokemon WHERE id=? AND user_id=?", (int(raw), user.id))
+    else:
+        cur.execute("SELECT id,pokemon_name,COALESCE(nickname,''),COALESCE(shiny,0),COALESCE(special_tag,'') "
+                    "FROM user_pokemon WHERE user_id=? AND "
+                    "(LOWER(pokemon_name)=LOWER(?) OR LOWER(COALESCE(nickname,''))=LOWER(?)) ORDER BY id",
+                    (user.id, raw, raw))
+    rows = cur.fetchall()
+    if not rows and not raw.isdigit():
+        cur.execute("SELECT id,pokemon_name,COALESCE(nickname,''),COALESCE(shiny,0),COALESCE(special_tag,'') "
+                    "FROM user_pokemon WHERE user_id=? AND LOWER(pokemon_name) LIKE LOWER(?) ORDER BY id",
+                    (user.id, f"%{raw}%"))
+        rows = cur.fetchall()
+    if not rows:
+        conn.close()
+        await update.message.reply_text("❌ You don't own a Pokémon matching that name/ID.")
+        return
+    if len(rows) > 1:
+        conn.close()
+        listing = "\n".join(f"• <code>{r[0]}</code> — {append_special_tag(r[2] or r[1], r[4])}" for r in rows[:10])
+        await update.message.reply_text(f"Multiple matches. Use <code>/simpleshiny ID</code>:\n{listing}",
+                                        parse_mode="HTML")
+        return
+    pkmn_db_id, name, nickname, already_shiny, tag = rows[0]
+    conn.close()
+    if already_shiny:
+        await update.message.reply_text("✨ That Pokémon is already shiny.")
+        return
+    if str(tag or "").strip():
+        await update.message.reply_text(
+            "🚫 The Basic Shiny Serum only works on <b>plain</b> Pokémon.\n"
+            "Rarity/Winter/Ancient/Special forms are excluded — use /shinyorb for any Pokémon, "
+            "or /shinyancient for Ancient ones.", parse_mode="HTML")
+        return
+    try:
+        restricted = await _nc_is_restricted_by_db(int(pkmn_db_id))
+    except Exception:
+        restricted = False
+    if restricted:
+        await update.message.reply_text(
+            "🚫 Legendary/Mythical Pokémon can't use the Basic Shiny Serum. Use /shinyorb instead.",
+            parse_mode="HTML")
+        return
+    if not _eg_item_take(user.id, "simple_shiny", 1):
+        await update.message.reply_text("❌ You need a 🧪 Basic Shiny Serum (buy it in /blackmarket).")
+        return
+    conn = sqlite3.connect("ZNX.db")
+    try:
+        conn.execute("UPDATE user_pokemon SET shiny=1 WHERE id=? AND user_id=?", (pkmn_db_id, user.id))
+        conn.commit()
+    finally:
+        conn.close()
+    display = display_name_with_shiny(nickname or name, True)
+    await update.message.reply_text(f"🧪 <b>BASIC SHINY SERUM USED!</b>\n\n{display} is now shiny!",
+                                    parse_mode="HTML")
+
+
 # ════════════════════════════════════ SQUAD SYSTEM ════════════════════════════════════
 
 # ── Helper Functions ─────────────────────────────────────────────────────────────────
@@ -17251,6 +17327,11 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• /globalraid — Cataclysm global raid\n"
         "• /raidparty — Co-op raid squad\n"
         "• /blackmarket — Midnight Black Market\n"
+        "• /simpleshiny — Basic Shiny Serum (plain Pokémon only)\n"
+        "• /shinyancient — make an Ancient Pokémon a Shiny Ancient (5 Prisms)\n"
+        "• /auctionpanel — admin auction control panel\n"
+        "• /tourpanel — admin tournament control panel\n"
+        "• /bmrefund — admin: refund Black Market purchases (+10k)\n"
         "• /bounty — Outlaw bounty board\n"
         "• /teampower — team power breakdown & how to raise it\n"
         "• /stones — how to use Mega Stones and rare-form stones\n"
@@ -17296,7 +17377,18 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• /motivation — a boost 🔥\n"
         "• /shinyorb — use a Prism Orb to make any Pokémon shiny\n"
     )
-    await update.message.reply_text(text, parse_mode="HTML")
+    def _chunk(_t, _lim=3800):
+        _parts, _cur = [], ""
+        for _line in _t.split("\n"):
+            if len(_cur) + len(_line) + 1 > _lim:
+                _parts.append(_cur); _cur = _line
+            else:
+                _cur = (_cur + "\n" + _line) if _cur else _line
+        if _cur:
+            _parts.append(_cur)
+        return _parts
+    for _chunk_msg in _chunk(text):
+        await update.message.reply_text(_chunk_msg, parse_mode="HTML")
     try:
         cmds = set()
         for group in context.application.handlers.values():
@@ -24546,6 +24638,8 @@ def _bm_parse_effect(effect: str):
     if low.startswith("key:"):
         col = low.split(":", 1)[1].strip()
         return lambda uid, qty=1, c=col: update_user(uid, **{c: 1})
+    if low == "simpleshiny":
+        return lambda uid, qty=1: _eg_item_add(uid, "simple_shiny", max(1, qty))
     return None
 
 
@@ -42617,6 +42711,7 @@ def _eg_init() -> None:
         ("shadow_egg", "🌑 Corrupted Shadow Egg", _price(40000), 2, "egg"),
         ("master_ball", "🟣 Smuggled Master Ball", _price(150000), 2, "master"),
         ("ancient_ball", "🔮 Smuggled Ancient Ball", _price(260000), 1, "ancient"),
+        ("simple_shiny", "🧪 Basic Shiny Serum", _price(35000), 3, "simpleshiny"),
     ]
     # Ultra-rare contraband: ₹500,000 – ₹1,000,000 (price scales with value).
     ultra_seed = [
@@ -50413,6 +50508,7 @@ def main() -> None:
     application.add_handler(CommandHandler("expcharm", use_expcharm))
     application.add_handler(CommandHandler("shinyspray", use_shinyspray))
     application.add_handler(CommandHandler("shinyorb", shinyorb_cmd))
+    application.add_handler(CommandHandler("simpleshiny", simpleshiny_cmd))
     application.add_handler(CallbackQueryHandler(boost_stat_callback, pattern="^boost_stat:"))
     application.add_handler(CallbackQueryHandler(vitamin_stat_callback, pattern="^vit_stat:"))
     application.add_handler(CallbackQueryHandler(berry_stat_callback, pattern="^berry_stat:"))
