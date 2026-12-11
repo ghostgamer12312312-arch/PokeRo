@@ -24816,7 +24816,8 @@ async def ap_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await query.answer("❌ Unauthorized.", show_alert=True)
         return
 
-    await query.answer()
+    # NOTE: do NOT answer the query here. Individual branches answer exactly
+    # once; a second answer() raises BadRequest and would abort the render.
 
     # ── Rarity Themes ──────────────────────────────────────────────────────
     if data == "ap_rarity":
