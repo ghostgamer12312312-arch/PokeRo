@@ -24396,11 +24396,23 @@ def _tour_rules_keyboard(tid: int) -> InlineKeyboardMarkup:
 async def _ap_render_tour_rules(query, tid: int) -> None:
     """Render the tournament team-rules / duplicate-restriction panel."""
     kb = _tour_rules_keyboard(tid)
-    await query.edit_message_text(
-        f"{_tour_rules_text(tid)}\n\n"
-        "<i>Team limits are enforced when players join. Off = category not allowed; "
-        "All = up to 6.</i>",
-        parse_mode="HTML", reply_markup=kb)
+    txt = (f"{_tour_rules_text(tid)}\n\n"
+           "<i>Team limits are enforced when players join. Off = category not allowed; "
+           "All = up to 6.</i>")
+    try:
+        await query.edit_message_text(txt, parse_mode="HTML", reply_markup=kb)
+        return
+    except Exception:
+        pass
+    try:
+        await query.edit_message_caption(caption=txt, parse_mode="HTML", reply_markup=kb)
+        return
+    except Exception:
+        pass
+    try:
+        await query.message.reply_text(txt, parse_mode="HTML", reply_markup=kb)
+    except Exception:
+        pass
 
 
 def _bm_ensure() -> None:
@@ -24412,6 +24424,10 @@ def _bm_ensure() -> None:
                 conn.execute(f"ALTER TABLE eg_market ADD COLUMN {_col} {_ddl}")
             except sqlite3.OperationalError:
                 pass
+        conn.execute("CREATE TABLE IF NOT EXISTS bm_purchases("
+                     "id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, item TEXT, "
+                     "effect TEXT, qty INTEGER DEFAULT 1, price INTEGER, currency TEXT, "
+                     "refunded INTEGER DEFAULT 0, ts INTEGER)")
         conn.commit()
     finally:
         conn.close()
@@ -25792,6 +25808,8 @@ async def ap_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
              InlineKeyboardButton("✨ Sprays", callback_data="ap_tp_prompt:sprays")],
             [InlineKeyboardButton("🏛 Ancient Items", callback_data="ap_tp_prompt:ancients"),
              InlineKeyboardButton("🪨 Rarity Stones", callback_data="ap_tp_prompt:stones")],
+            [InlineKeyboardButton("🔥 G-Max Orbs", callback_data="ap_tp_prompt:gmaxorbs"),
+             InlineKeyboardButton("🔴 Dynamax Orbs", callback_data="ap_tp_prompt:dynamaxorbs")],
             [InlineKeyboardButton("📘 Tutor Moves", callback_data="ap_tp_prompt:tutors"),
              InlineKeyboardButton("🧭 HMs", callback_data="ap_tp_prompt:hms")],
             [InlineKeyboardButton("▶ Start Tournament", callback_data="ap_tp_start"),
@@ -25814,13 +25832,8 @@ async def ap_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await query.answer("No open tournament.", show_alert=True)
             return
         tid = int(row[0])
-        text_rules = _tour_rules_text(tid)
-        kb = _tour_rules_keyboard(tid)
-        await query.edit_message_text(
-            f"{text_rules}\n\n"
-            "<i>Team limits are enforced when players join. Off = category not allowed; "
-            "All = up to 6.</i>",
-            parse_mode="HTML", reply_markup=kb)
+        await query.answer()
+        await _ap_render_tour_rules(query, tid)
         return
 
     if data == "ap_tp_noop":
@@ -25914,6 +25927,8 @@ async def ap_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             "hms": "Send <code>random 2</code> or an HM name/number, e.g. <code>3 1</code> or <code>Surf 1</code>",
             "ancients": "Send e.g. <code>tablet 3 starlight 2 prism 1</code>",
             "stones": "Send e.g. <code>Lunar Stone 2 Galactic Stone 1</code>",
+            "gmaxorbs": "Send <code>random 3</code> or species, e.g. <code>charizard 2 gengar 1</code>",
+            "dynamaxorbs": "Send quantity, e.g. <code>5</code>",
         }
         ADMIN_PENDING[user.id] = {"action": "tourney_prize", "kind": kind}
         await query.edit_message_text(
@@ -42738,7 +42753,8 @@ def _eg_market_reset_stock() -> None:
     conn.execute("UPDATE eg_market SET base_price=price WHERE base_price IS NULL")
     conn.execute("UPDATE eg_market SET stock=0")
     cats = [r[0] for r in conn.execute(
-        "SELECT DISTINCT category FROM eg_market WHERE category IS NOT NULL").fetchall()]
+        "SELECT DISTINCT category FROM eg_market WHERE category IS NOT NULL "
+        "AND category != 'stones'").fetchall()]
     for cat in cats:
         rows = conn.execute(
             "SELECT item, max_stock, base_price FROM eg_market WHERE category=? "
@@ -42753,7 +42769,6 @@ def _eg_market_reset_stock() -> None:
 _EG_MARKET_CATS = {
     "ultra": "🌟 Ultra-Rare Contraband",
     "orbs": "🔥 G-Max Orbs",
-    "stones": "🪨 Rarity Stones",
     "ancient": "🏛 Ancient Relics",
     "moves": "📘 TMs & Tutor Scrolls",
     "rare": "💎 Rare Contraband",
@@ -42763,7 +42778,7 @@ _EG_MARKET_CATS = {
 _EG_MARKET_PAGE_SIZE = 6
 
 
-_BM_EXCLUSIVE_TO_AUCTION = "1=1"
+_BM_EXCLUSIVE_TO_AUCTION = "effect NOT LIKE 'stone:%'"
 
 
 def _eg_market_page_rows(category: str, page: int = 1):
@@ -42868,6 +42883,46 @@ async def spawnmarket_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await update.message.reply_text("❌ Admin only.")
         return
     _eg_open_market(context.bot)
+
+
+async def bmrefund_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/bmrefund [effect_prefix] — refund Black Market purchases, remove the item
+    and grant +10,000 RR. Defaults to rarity stones (stone:)."""
+    if not _ap_is_admin(update.effective_user.id):
+        await update.message.reply_text("❌ Admin only.")
+        return
+    _bm_ensure()
+    prefix = (context.args[0] if context.args else "stone:").strip()
+    conn = _eg_db()
+    try:
+        rows = conn.execute("SELECT id,user_id,item,effect,qty,price,currency FROM bm_purchases "
+                            "WHERE refunded=0 AND effect LIKE ?", (prefix + "%",)).fetchall()
+        if not rows:
+            await update.message.reply_text(
+                f"✅ No un-refunded purchases matching <code>{prefix}</code>.", parse_mode="HTML")
+            return
+        total = 0
+        for pid, uid, item, effect, qty, price, currency in rows:
+            wallet = "glacier_crystals" if (currency or "rr") == "gc" else "rorupee"
+            increment_user(uid, **{wallet: int(price)})
+            increment_user(uid, rorupee=10000)
+            if effect.lower().startswith("stone:"):
+                sn = effect.split(":", 1)[1].strip()
+                try:
+                    sc = sqlite3.connect("ZNX.db")
+                    sc.execute("UPDATE user_stones SET quantity=MAX(0,quantity-?) "
+                               "WHERE user_id=? AND stone_name=?", (int(qty), uid, sn))
+                    sc.commit(); sc.close()
+                except Exception:
+                    pass
+            conn.execute("UPDATE bm_purchases SET refunded=1 WHERE id=?", (pid,))
+            total += 1
+        conn.commit()
+    finally:
+        conn.close()
+    await update.message.reply_text(
+        f"✅ Refunded <b>{total}</b> purchase(s) matching <code>{prefix}</code> "
+        f"(money back + 10,000 RR each, item removed).", parse_mode="HTML")
     await update.message.reply_text("✅ Black Market spawned for 60 minutes.")
 
 
@@ -42938,6 +42993,13 @@ async def eg_market_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             _grant = _bm_parse_effect(effect)
             if _grant:
                 _grant(user.id, 1)
+        try:
+            conn.execute("INSERT INTO bm_purchases(user_id,item,effect,qty,price,currency,ts) "
+                         "VALUES(?,?,?,?,?,?,?)",
+                         (user.id, item, effect, 1, int(price), currency, int(time.time())))
+            conn.commit()
+        except Exception:
+            pass
         await q.answer(f"Bought {name}!")
     try:
         await q.edit_message_text(_eg_market_text(category, page),
@@ -45668,6 +45730,26 @@ def _eg_add_prize_from_text(cfg: dict, kind: str, text: str) -> tuple[bool, str]
         count = int(toks[1]) if len(toks) > 1 and toks[1].isdigit() else 1
         entries.append({"num": num, "count": max(1, count)})
         return True, f"Added {table[num]['name']} ×{max(1, count)}."
+    if kind in ("gmaxorbs", "gmax_orbs", "gmax"):
+        entries = cfg.setdefault("gmaxorbs", [])
+        if toks[0].lower() == "random":
+            count = int(toks[1]) if len(toks) > 1 and toks[1].isdigit() else 1
+            entries.append({"random": True, "count": max(1, count)})
+            return True, f"Added {max(1, count)} random G-Max Orb(s)."
+        i = 0; added = 0
+        while i < len(toks):
+            key = _gmax_species_key(toks[i])
+            if not key:
+                return False, f"Unknown G-Max species: {toks[i]}"
+            qty = int(toks[i + 1]) if i + 1 < len(toks) and toks[i + 1].isdigit() else 1
+            entries.append({"species": key, "count": max(1, qty)})
+            added += 1
+            i += 2 if (i + 1 < len(toks) and toks[i + 1].isdigit()) else 1
+        return True, f"Added {added} G-Max Orb entr(y/ies)."
+    if kind in ("dynamaxorbs", "dynamax_orbs", "dynamax"):
+        qty = int(toks[0]) if toks[0].isdigit() else 1
+        cfg["dynamax_orbs"] = int(cfg.get("dynamax_orbs", 0)) + max(1, qty)
+        return True, f"Added {max(1, qty)} Dynamax Orb(s)."
     if kind == "megas":
         megas = cfg.setdefault("megas", [])
         if toks[0].lower() == "random":
@@ -45773,6 +45855,22 @@ def _eg_prize_summary(cfg: dict, default_rupees: int = 0) -> str:
         lines.append(f"💰 <b>{rupees:,}</b> RoRupees")
     if int(cfg.get("crystals", 0) or 0):
         lines.append(f"💠 <b>{int(cfg['crystals']):,}</b> Glacier Crystals")
+    for _k, _q in (cfg.get("ancients") or {}).items():
+        if int(_q) > 0:
+            _lbl = {"tablet": "Ancient Relic Tablet", "starlight": "Primordial Starlight",
+                    "prism": "Celestial Prism"}.get(_k, _k)
+            lines.append(f"🏛 <b>{_lbl}</b> ×{int(_q)}")
+    for _nm, _q in (cfg.get("stones") or {}).items():
+        if int(_q) > 0:
+            lines.append(f"🪨 <b>{_nm}</b> ×{int(_q)}")
+    for _entry in (cfg.get("gmaxorbs") or []):
+        if _entry.get("random"):
+            lines.append(f"🔥 <b>{int(_entry.get('count', 1))} random G-Max Orb(s)</b>")
+        else:
+            lines.append(f"🔥 <b>G-Max Orb ({str(_entry.get('species','')).title()})</b> "
+                         f"×{int(_entry.get('count', 1))}")
+    if int(cfg.get("dynamax_orbs", 0) or 0):
+        lines.append(f"🔴 <b>{int(cfg['dynamax_orbs']):,} Dynamax Orb(s)</b>")
     for col, qty in (cfg.get("balls") or {}).items():
         if int(qty) > 0:
             label = ITEM_UI_NAMES.get(col, col.replace("_", " ").title())
@@ -45901,6 +45999,21 @@ async def _eg_grant_tourney_prize(user_id: int, cfg: dict) -> str:
                 lines.append(f"🪨 {_nm} ×{int(_q)}")
             except Exception:
                 pass
+    for _entry in (cfg.get("gmaxorbs") or []):
+        _count = max(1, int(_entry.get("count", 1)))
+        if _entry.get("random"):
+            for _ in range(_count):
+                grant_gmax_orb(user_id, random.choice(sorted(GMAX_MOVES)), 1)
+            lines.append(f"🔥 {_count} random G-Max Orb(s)")
+        else:
+            _sp = _entry.get("species")
+            if _sp:
+                grant_gmax_orb(user_id, _sp, _count)
+                lines.append(f"🔥 G-Max Orb ({str(_sp).title()}) ×{_count}")
+    if int(cfg.get("dynamax_orbs", 0) or 0):
+        _n = int(cfg["dynamax_orbs"])
+        increment_user(user_id, dynamax_orb=_n)
+        lines.append(f"🔴 {_n} Dynamax Orb(s)")
     for col, qty in (cfg.get("balls") or {}).items():
         qty = int(qty)
         if qty > 0:
@@ -49946,6 +50059,7 @@ def register_endgame_handlers(application: Application) -> None:
     for name, fn in [
         ("tower", tower_cmd), ("towerrank", towerrank_cmd), ("useiv", useiv_cmd),
         ("blackmarket", blackmarket_cmd), ("spawnmarket", spawnmarket_cmd),
+        ("bmrefund", bmrefund_cmd),
         ("bounty", bounty_cmd), ("bountyboard", bounty_cmd), ("setbounty", setbounty_cmd),
         ("bountyfight", bountyfight_cmd), ("bountyhunt", bountyfight_cmd),
         ("teampower", teampower_cmd), ("tp", teampower_cmd),
@@ -52183,6 +52297,8 @@ async def tourpanel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
          InlineKeyboardButton("🧭 HMs", callback_data="ap_tp_prompt:hms")],
         [InlineKeyboardButton("🏛 Ancient Items", callback_data="ap_tp_prompt:ancients"),
          InlineKeyboardButton("🪨 Rarity Stones", callback_data="ap_tp_prompt:stones")],
+        [InlineKeyboardButton("🔥 G-Max Orbs", callback_data="ap_tp_prompt:gmaxorbs"),
+         InlineKeyboardButton("🔴 Dynamax Orbs", callback_data="ap_tp_prompt:dynamaxorbs")],
         [InlineKeyboardButton("📜 Team Rules / Duplicates", callback_data="ap_tp_rules")],
         [InlineKeyboardButton("▶ Start", callback_data="ap_tp_start"),
          InlineKeyboardButton("⏹ End", callback_data="ap_tp_end")],
