@@ -25400,8 +25400,8 @@ async def ap_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
              InlineKeyboardButton("Remove Money", callback_data=f"ap_remove_money:{target_id}")],
             [InlineKeyboardButton("Give Item", callback_data=f"ap_give_item_menu:{target_id}"),
              InlineKeyboardButton("Give Pokémon", callback_data=f"ap_give_poke_prompt:{target_id}")],
-            [InlineKeyboardButton("📘 Tutor Scrolls", callback_data=f"ap_give_tutor_prompt:{target_id}"),
-             InlineKeyboardButton("🧭 HM Scrolls", callback_data=f"ap_give_hm_prompt:{target_id}")],
+            [InlineKeyboardButton("📘 Tutor Scrolls", callback_data=f"ap_gtutor_menu:{target_id}:0"),
+             InlineKeyboardButton("🧭 HM Scrolls", callback_data=f"ap_ghm_menu:{target_id}:0")],
             [InlineKeyboardButton("Ban", callback_data=f"ap_ban_menu:{target_id}"),
              InlineKeyboardButton("Unban", callback_data=f"ap_unban:{target_id}")],
             [InlineKeyboardButton("Reset Limits", callback_data=f"ap_reset_limits:{target_id}"),
@@ -25466,15 +25466,68 @@ async def ap_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         rows = []
         for label, col in _AP_ITEM_CATALOG:
             rows.append([InlineKeyboardButton(label, callback_data=f"ap_give_item_prompt:{target_id}:{col}")])
-        rows.append([InlineKeyboardButton("📘 Tutor Scroll", callback_data=f"ap_give_tutor_prompt:{target_id}"),
-                     InlineKeyboardButton("📀 TM", callback_data=f"ap_give_tm_menu:{target_id}:0"),
-                     InlineKeyboardButton("🧭 HM Scroll", callback_data=f"ap_give_hm_prompt:{target_id}")])
+        rows.append([InlineKeyboardButton("📀 TM", callback_data=f"ap_give_tm_menu:{target_id}:0"),
+                     InlineKeyboardButton("📘 Tutor", callback_data=f"ap_gtutor_menu:{target_id}:0"),
+                     InlineKeyboardButton("🧭 HM", callback_data=f"ap_ghm_menu:{target_id}:0")])
         rows.append([InlineKeyboardButton("❄️ Winter Items", callback_data=f"ap_give_winter_menu:{target_id}")])
         rows.append(_ap_back_btn(f"ap_trainer_view:{target_id}"))
         await query.edit_message_text("Select item to give:", reply_markup=InlineKeyboardMarkup(rows))
         return
 
-    # ── Give Tutor / HM scrolls ────────────────────────────────────────────
+    # ── Give Tutor / HM scrolls (button-driven) ────────────────────────────
+    if data.startswith(("ap_gtutor_menu:", "ap_ghm_menu:")):
+        parts = data.split(":")
+        is_tutor = parts[0] == "ap_gtutor_menu"
+        tid = int(parts[1]); page = int(parts[2]) if len(parts) > 2 else 0
+        table = TUTOR_MOVES if is_tutor else HM_MOVES
+        if is_tutor:
+            _tutor_moves_init()
+        else:
+            _hm_moves_init()
+        items = sorted(table.items())
+        per = 8
+        pages = max(1, (len(items) + per - 1) // per)
+        page = max(0, min(page, pages - 1))
+        prefix = "ap_gtutor_pick:" if is_tutor else "ap_ghm_pick:"
+        rows = [[InlineKeyboardButton(f"{m['name']} #{n}", callback_data=f"{prefix}{tid}:{n}")]
+                for n, m in items[page * per:(page + 1) * per]]
+        nav = []
+        navp = parts[0]
+        if page > 0:
+            nav.append(InlineKeyboardButton("⬅️", callback_data=f"{navp}:{tid}:{page-1}"))
+        nav.append(InlineKeyboardButton(f"{page+1}/{pages}", callback_data="ap_noop"))
+        if page < pages - 1:
+            nav.append(InlineKeyboardButton("➡️", callback_data=f"{navp}:{tid}:{page+1}"))
+        if nav:
+            rows.append(nav)
+        rows.append(_ap_back_btn(f"ap_give_item_menu:{tid}"))
+        title = ("📘 <b>Tutor Scrolls</b> — tap a move to give 1\n"
+                 if is_tutor else "🧭 <b>HM Scrolls</b> — tap a move to give 1\n")
+        try:
+            await query.edit_message_text(title, reply_markup=InlineKeyboardMarkup(rows), parse_mode="HTML")
+        except Exception:
+            await query.edit_message_caption(title, reply_markup=InlineKeyboardMarkup(rows), parse_mode="HTML")
+        return
+    if data.startswith(("ap_gtutor_pick:", "ap_ghm_pick:")):
+        parts = data.split(":")
+        is_tutor = parts[0] == "ap_gtutor_pick"
+        tid, num = int(parts[1]), int(parts[2])
+        table = TUTOR_MOVES if is_tutor else HM_MOVES
+        if num not in table:
+            await query.answer("Unknown move.", show_alert=True)
+            return
+        if is_tutor:
+            _tutor_moves_init(); _tutor_grant(tid, num, 1)
+        else:
+            _hm_moves_init(); _hm_grant(tid, num, 1)
+        info = _ap_get_trainer_full(tid)
+        name = info["trainer_name"] if info else str(tid)
+        _ap_log(user.id, user.first_name or str(user.id),
+                f"Gave 1x {'Tutor' if is_tutor else 'HM'} {table[num]['name']}", tid, name)
+        await query.answer(f"✅ Gave 1x {table[num]['name']} to {name}")
+        return
+
+    # ── Give Tutor / HM scrolls (text entry, legacy) ───────────────────────
     if data.startswith(("ap_give_tutor_prompt:", "ap_give_hm_prompt:")):
         is_tutor = data.startswith("ap_give_tutor_prompt:")
         target_id = int(data.split(":")[1])
