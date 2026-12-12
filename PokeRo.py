@@ -24444,7 +24444,23 @@ _AP_ITEM_CATALOG = [
     ("💗 Revive", "revive"), ("🔮 Guardian Token", "guardian_tokens"),
     ("🗼 Tower Token", "tower_tokens"), ("🌠 Prism Orb", "shiny_orb"),
     ("💠 Glacier Crystals", "glacier_crystals"), ("🎁 Beginner Crate", "beginner_crate"),
+    ("⚡ Dynamax Orb", "dynamax_orb"),
+    ("🏛 Ancient Relic Tablet", "ancient_relic_tablet"),
+    ("✨ Primordial Starlight", "primordial_starlight"),
+    ("💠 Celestial Prism", "celestial_prism"),
+    ("🌙 Lunar Stone", "lunar_stone"), ("🌧 Rain Stone", "rainy_stone"),
+    ("🌫 Mist Stone", "mist_stone"), ("⛈ ThunderStone", "thunder_stone"),
+    ("🌊 Tidal Stone", "tidal_stone"), ("🧛 Vampiric Stone", "vampiric_stone"),
+    ("👑 Almian Stone", "almian_stone"), ("🌌 Galactic Stone", "galactic_stone"),
 ]
+
+# Stones are stored both as user columns and in user_stones (for bag display).
+_STONE_COL_TO_NAME = {
+    "lunar_stone": "Lunar Stone", "rainy_stone": "Rain Stone",
+    "mist_stone": "Mist Stone", "thunder_stone": "Thunderstorm Stone",
+    "tidal_stone": "Tidal Stone", "vampiric_stone": "Vampiric Stone",
+    "almian_stone": "Almian Stone", "galactic_stone": "Galactic Stone",
+}
 
 
 def _tour_rules_keyboard(tid: int) -> InlineKeyboardMarkup:
@@ -25469,9 +25485,47 @@ async def ap_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         rows.append([InlineKeyboardButton("📀 TM", callback_data=f"ap_give_tm_menu:{target_id}:0"),
                      InlineKeyboardButton("📘 Tutor", callback_data=f"ap_gtutor_menu:{target_id}:0"),
                      InlineKeyboardButton("🧭 HM", callback_data=f"ap_ghm_menu:{target_id}:0")])
-        rows.append([InlineKeyboardButton("❄️ Winter Items", callback_data=f"ap_give_winter_menu:{target_id}")])
+        rows.append([InlineKeyboardButton("❄️ Winter Items", callback_data=f"ap_give_winter_menu:{target_id}"),
+                     InlineKeyboardButton("🔥 G-Max Orbs", callback_data=f"ap_give_gmax_menu:{target_id}:0")])
         rows.append(_ap_back_btn(f"ap_trainer_view:{target_id}"))
         await query.edit_message_text("Select item to give:", reply_markup=InlineKeyboardMarkup(rows))
+        return
+
+    # ── Give G-Max Orbs (button-driven) ────────────────────────────────────
+    if data.startswith("ap_give_gmax_menu:"):
+        parts = data.split(":")
+        tid = int(parts[1]); page = int(parts[2]) if len(parts) > 2 else 0
+        _gmax_orbs_init()
+        items = list(_GMAX_ORBS)
+        per = 8
+        pages = max(1, (len(items) + per - 1) // per)
+        page = max(0, min(page, pages - 1))
+        rows = [[InlineKeyboardButton(o, callback_data=f"ap_give_gmax_pick:{tid}:{i}")]
+                for i, o in enumerate(items[page * per:(page + 1) * per], start=page * per)]
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("⬅️", callback_data=f"ap_give_gmax_menu:{tid}:{page-1}"))
+        nav.append(InlineKeyboardButton(f"{page+1}/{pages}", callback_data="ap_noop"))
+        if page < pages - 1:
+            nav.append(InlineKeyboardButton("➡️", callback_data=f"ap_give_gmax_menu:{tid}:{page+1}"))
+        if nav:
+            rows.append(nav)
+        rows.append(_ap_back_btn(f"ap_give_item_menu:{tid}"))
+        await query.edit_message_text("🔥 <b>G-Max Orbs</b> — tap to give 1",
+                                      reply_markup=InlineKeyboardMarkup(rows), parse_mode="HTML")
+        return
+    if data.startswith("ap_give_gmax_pick:"):
+        parts = data.split(":")
+        tid, idx = int(parts[1]), int(parts[2])
+        if not (0 <= idx < len(_GMAX_ORBS)):
+            await query.answer("Unknown orb.", show_alert=True)
+            return
+        orb = _GMAX_ORBS[idx]
+        grant_gmax_orb(tid, orb, 1)
+        info = _ap_get_trainer_full(tid)
+        name = info["trainer_name"] if info else str(tid)
+        _ap_log(user.id, user.first_name or str(user.id), f"Gave 1x {orb}", tid, name)
+        await query.answer(f"✅ Gave 1x {orb} to {name}")
         return
 
     # ── Give Tutor / HM scrolls (button-driven) ────────────────────────────
@@ -27038,6 +27092,26 @@ async def ap_message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
             await update.message.reply_text("❌ Enter a positive integer amount.")
             return
         increment_user(target_id, **{col: amount})
+        if col in _STONE_COL_TO_NAME:
+            try:
+                conn = sqlite3.connect("ZNX.db")
+                try:
+                    row = conn.execute(
+                        "SELECT quantity FROM user_stones WHERE user_id=? AND stone_name=?",
+                        (target_id, _STONE_COL_TO_NAME[col])).fetchone()
+                    if row:
+                        conn.execute(
+                            "UPDATE user_stones SET quantity=quantity+? WHERE user_id=? AND stone_name=?",
+                            (amount, target_id, _STONE_COL_TO_NAME[col]))
+                    else:
+                        conn.execute(
+                            "INSERT INTO user_stones (user_id, stone_name, quantity) VALUES (?,?,?)",
+                            (target_id, _STONE_COL_TO_NAME[col], amount))
+                    conn.commit()
+                finally:
+                    conn.close()
+            except Exception as _e:
+                logger.error(f"[give stone mirror] {_e}")
         info = _ap_get_trainer_full(target_id)
         name = info["trainer_name"] if info else str(target_id)
         _ap_log(user.id, user.first_name or str(user.id), f"Gave {amount}x {col}", target_id, name)
