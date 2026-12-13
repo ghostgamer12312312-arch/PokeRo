@@ -346,6 +346,34 @@ def _vip_active(user_id: int) -> bool:
         return False
 
 
+def _distribute_vip_tax(amount: int) -> int:
+    """Split a sale tax evenly among all currently-active VIP Pass holders.
+    Returns the total amount actually paid out. Safe no-op if nobody is VIP."""
+    amount = int(amount or 0)
+    if amount <= 0:
+        return 0
+    try:
+        conn = sqlite3.connect("ZNX.db")
+        try:
+            rows = conn.execute(
+                "SELECT user_id FROM users WHERE COALESCE(vip_expires,0)>?",
+                (int(time.time()),)).fetchall()
+        finally:
+            conn.close()
+        vips = [int(r[0]) for r in rows if r and r[0]]
+        if not vips:
+            return 0
+        share = amount // len(vips)
+        if share <= 0:
+            return 0
+        for uid in vips:
+            increment_user(uid, rorupee=share)
+        return share * len(vips)
+    except Exception as _e:
+        logger.error(f"[vip tax] {_e}")
+        return 0
+
+
 def update_user(user_id: int, **changes) -> None:
     """Apply `changes` (column=value keyword args) to a trainer's profile.
 
@@ -3248,6 +3276,12 @@ HUNT_RARE_DROPS = (
 )
 HUNT_RARE_LOCK = asyncio.Lock()
 
+# Win-based pity cycles for rare wild spawns. Only *won* battles advance these
+# counters; fleeing / just re-rolling /hunt never does. When the threshold is
+# reached the matching rarity spawns on the next /hunt and the counter resets.
+LEGENDARY_HUNT_THRESHOLD = 5000
+ANCIENT_HUNT_THRESHOLD = 25000
+
 
 async def _hunt_award_win_drops(user_id: int, trainer_name: str, bot) -> None:
     """Called ONLY when a wild hunt battle is won.
@@ -3479,7 +3513,8 @@ def init_db():
         "mist_stone INTEGER DEFAULT 0", "thunder_stone INTEGER DEFAULT 0",
         "tidal_stone INTEGER DEFAULT 0", "vampiric_stone INTEGER DEFAULT 0",
         "almian_stone INTEGER DEFAULT 0", "galactic_stone INTEGER DEFAULT 0",
-        "hunt_win_count INTEGER DEFAULT 0", "police_ban_until INTEGER DEFAULT 0"
+        "hunt_win_count INTEGER DEFAULT 0", "police_ban_until INTEGER DEFAULT 0",
+        "legendary_hunt_progress INTEGER DEFAULT 0", "ancient_hunt_progress INTEGER DEFAULT 0"
     ]
     # Add boosted_stats column to user_pokemon if not present
     try:
@@ -7501,35 +7536,43 @@ async def sell_item(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("❌ This item can't be sold.")
         return
         
-    # Sell-back is intentionally much lower than buy price: roughly 1/3 for
-    # normal items, and only 15% for Master Balls (≈45k on a 300k ball).
+    # Master Balls sell for 45% of buy price (was 15%). Every sale carries a
+    # 5%→10% tax that scales with quantity and is paid out to active VIP
+    # Pass holders. Other items keep the ~1/3 sell-back.
     if item_name in ("master", "master_ball"):
-        unit_price = int(ITEM_PRICES[item_name] * 0.15)
+        unit_price = int(ITEM_PRICES[item_name] * 0.45)
     else:
         unit_price = ITEM_PRICES[item_name] // 3
-    earn = unit_price * quantity
+    gross = unit_price * quantity
+    tax_rate = min(0.10, 0.05 + 0.01 * (quantity - 1))
+    tax = int(round(gross * tax_rate))
+    earn = gross - tax
     db_col = ITEM_DB_COLS[item_name]
     ui_name = ITEM_UI_NAMES[item_name]
-    
+
     profile = get_user(user.id)
     if profile is None:
         await update.message.reply_text("You haven't registered yet! Type /start to begin your journey.")
         return
-        
+
     current_amount = profile.get(db_col) or 0
-    
+
     if current_amount < quantity:
         await update.message.reply_text("❌ You don't have enough of this item to sell.")
         return
-        
+
     increment_user(user.id, rorupee=earn, **{db_col: -quantity})
+    vip_paid = _distribute_vip_tax(tax)
     new_bal = get_user(user.id)["rorupee"]
-    
+
     ui = (
         "💸 Sold Successfully!\n\n"
         f"📦 Sold: {ui_name} x{quantity}\n"
-        f"💰 Earned: {earn} 💴\n"
-        f"💳 New Balance: {new_bal} 💴"
+        f"💰 Gross: {gross:,} 💴\n"
+        f"🏦 Tax ({int(tax_rate*100)}%): -{tax:,} 💴"
+        + (f" → {vip_paid:,} 💴 to VIP holders" if vip_paid else " (no VIP holders online)")
+        + f"\n💰 Earned: {earn:,} 💴\n"
+        f"💳 New Balance: {new_bal:,} 💴"
     )
     await update.message.reply_text(ui)
 
@@ -8751,18 +8794,23 @@ async def _hunt_inner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if region not in REGION_DEX:
         region = "Kanto"
 
-    # Spawn rates: 1 in 1,000,000 chance for a Legendary/Mythical/Ultra Beast/Paradox Pokémon.
-    # If the rare roll succeeds, pick from the full cross-region rare pool (all legendary,
-    # mythical, Ultra Beast, and Paradox IDs known to this bot).
-    # If the rare roll fails, spawn a common Pokémon from the trainer's current region as normal.
-    if random.randint(1, 20_000) == 1:
-        # ANCIENT — the rarest spawn in the game (rarer than legendaries).
+    # Win-based rare spawn cycles (no random early legendaries):
+    #   * every won wild battle advances both pity counters
+    #   * at 1000 wins the next spawn is Legendary and the counter resets
+    #   * at 5000 wins the next spawn is Ancient and the counter resets
+    # Fleeing/abandoning a hunt never advances the counters.
+    _fresh = get_user(user.id) or profile or {}
+    _leg_prog = int(_fresh.get("legendary_hunt_progress") or 0)
+    _anc_prog = int(_fresh.get("ancient_hunt_progress") or 0)
+    if _anc_prog >= ANCIENT_HUNT_THRESHOLD:
         rarity = "ancient"
         pokemon_id = random.choice(ANCIENT_SLUGS)
-    elif random.randint(1, 6_000) == 1:
-        rarity = "legendary"  # Used for level/reward calculations; covers the full rare pool
+        update_user(user.id, ancient_hunt_progress=0)
+    elif _leg_prog >= LEGENDARY_HUNT_THRESHOLD:
+        rarity = "legendary"
         _rare_pool = _gencode_legendary_pool()
         pokemon_id = random.choice(_rare_pool)
+        update_user(user.id, legendary_hunt_progress=0)
     else:
         rarity = "common"
         pokemon_id = random.choice(REGION_DEX[region][rarity])
@@ -9300,6 +9348,11 @@ async def battle_move_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         )
 
         # ── Win-only hunt counter + ultra-rare Ancient/Stone drops ──────────
+        try:
+            if state.get("wild_rarity") == "common":
+                increment_user(user.id, legendary_hunt_progress=1, ancient_hunt_progress=1)
+        except Exception as _pity_err:
+            logger.error(f"[HUNT PITY] {_pity_err}")
         try:
             await _hunt_award_win_drops(
                 user.id, getattr(user, "first_name", "") or str(user.id), context.bot)
@@ -42758,6 +42811,7 @@ def _eg_init() -> None:
     conn.execute("CREATE TABLE IF NOT EXISTS eg_clan_members(user_id INTEGER PRIMARY KEY, clan_id INTEGER, role TEXT DEFAULT 'member', joined_at INTEGER)")
     conn.execute("CREATE TABLE IF NOT EXISTS eg_clan_treasury(clan_id INTEGER, item TEXT, qty INTEGER DEFAULT 0, PRIMARY KEY(clan_id,item))")
     conn.execute("CREATE TABLE IF NOT EXISTS eg_clan_allowances(clan_id INTEGER, user_id INTEGER, item TEXT, limit_qty INTEGER DEFAULT 0, claimed_qty INTEGER DEFAULT 0, PRIMARY KEY(clan_id,user_id,item))")
+    conn.execute("CREATE TABLE IF NOT EXISTS eg_clan_cash_members(clan_id INTEGER, user_id INTEGER, deposited INTEGER DEFAULT 0, withdrawn INTEGER DEFAULT 0, withdraw_limit INTEGER DEFAULT 0, PRIMARY KEY(clan_id,user_id))")
     conn.execute("CREATE TABLE IF NOT EXISTS eg_bounties(target_id INTEGER PRIMARY KEY, total INTEGER, placed_by INTEGER, created_at INTEGER, expires_at INTEGER)")
     conn.execute("CREATE TABLE IF NOT EXISTS eg_bounty_contrib(id INTEGER PRIMARY KEY AUTOINCREMENT, target_id INTEGER, placer_id INTEGER, amount INTEGER, created_at INTEGER)")
     for _col, _ddl in [("total_crystals", "INTEGER DEFAULT 0")]:
@@ -42828,6 +42882,8 @@ def _eg_init() -> None:
         ("rare_stone_hunts", "INTEGER DEFAULT 0"), ("rare_stone_next", "INTEGER DEFAULT 0"),
         ("shiny_orb", "INTEGER DEFAULT 0"), ("shiny_orb_hunts", "INTEGER DEFAULT 0"),
         ("shiny_orb_earned", "INTEGER DEFAULT 0"),
+        ("legendary_hunt_progress", "INTEGER DEFAULT 0"),
+        ("ancient_hunt_progress", "INTEGER DEFAULT 0"),
     ]:
         try:
             conn.execute(f"ALTER TABLE users ADD COLUMN {col} {ddl}")
