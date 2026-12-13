@@ -3302,7 +3302,14 @@ async def _hunt_award_win_drops(user_id: int, trainer_name: str, bot) -> None:
         if random.randint(1, 500) == 1:
             increment_user(user_id, dynamax_orb=1)
         found = []
+        _NO_HUNT_COLS = {
+            "ancient_relic_tablet", "primordial_starlight", "celestial_prism",
+            "lunar_stone", "rainy_stone", "mist_stone", "thunder_stone",
+            "tidal_stone", "vampiric_stone", "almian_stone", "galactic_stone",
+        }
         for col, label, rate, emoji in HUNT_RARE_DROPS:
+            if col in _NO_HUNT_COLS:
+                continue  # ancient relics & rarity stones: tournament/auction only
             if random.randint(1, rate) == 1:
                 if col in _stone_names:
                     conn = sqlite3.connect("ZNX.db")
@@ -17356,6 +17363,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• /guardians — list guardians\n"
         "• /guardian — guardian details\n"
         "• /equipguardian — equip a guardian\n"
+        "• /fuseguardian &lt;id1&gt; &lt;id2&gt; — fuse two guardians (×1.65–1.7 stats)\n"
         "• /guardianhelp — guardian guide\n\n"
         "🛒 <b>SHOP &amp; ECONOMY</b>\n"
         "• /romart — PokeRo market\n"
@@ -17395,6 +17403,8 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• /givetm — gift a TM to another trainer\n"
         "• /mines &lt;bet&gt; &lt;bombs&gt; [rr|gc] — Mines gambling (50–10,000; 8–20 bombs)\n"
         "• /clan — Clans & guilds\n"
+        "• /clanstartraid — start a clan raid (7-day cooldown)\n"
+        "• /resetclanraid — admin: clear a clan's raid cooldown\n"
         "• /tournament — Grand Championship\n"
         "• /tourrules — admin: team limits (legendary/ancient/rarity/dual-type/duplicates)\n\n"
         "✨ <b>RARE VARIANTS — VIEW COMMANDS</b>\n"
@@ -21937,6 +21947,12 @@ def _guardian_db_init() -> None:
         conn.execute("ALTER TABLE users ADD COLUMN guardian_tokens INTEGER DEFAULT 0")
     except sqlite3.OperationalError:
         pass
+    for _col, _ddl in (("fusion_mult", "REAL DEFAULT 1.0"),
+                       ("fused_with", "TEXT DEFAULT ''")):
+        try:
+            conn.execute(f"ALTER TABLE user_guardians ADD COLUMN {_col} {_ddl}")
+        except sqlite3.OperationalError:
+            pass
     conn.commit()
 
 def _guardian_stage_count(chapter: int) -> int:
@@ -21963,18 +21979,20 @@ def get_equipped_guardian(user_id: int) -> dict | None:
     if not g:
         return None
     grow = conn.execute(
-        "SELECT level, exp FROM user_guardians WHERE user_id=? AND guardian_id=?",
+        "SELECT level, exp, COALESCE(fusion_mult,1.0), COALESCE(fused_with,'') "
+        "FROM user_guardians WHERE user_id=? AND guardian_id=?",
         (user_id, row[0])).fetchone()
     if not grow:
         return None
-    return {**g, "level": grow[0], "exp": grow[1]}
+    return {**g, "level": grow[0], "exp": grow[1],
+            "fusion_mult": float(grow[2] or 1.0), "fused_with": grow[3] or ""}
 
 def guardian_bonuses(user_id: int) -> dict:
     """Scaled bonuses from equipped guardian: {'dmg','luck','catch','exp'} as percents."""
     g = get_equipped_guardian(user_id)
     if not g:
         return {"dmg": 0, "luck": 0, "catch": 0, "exp": 0}
-    scale = 1.0 + (g["level"] - 1) * 0.04  # +4% per level
+    scale = (1.0 + (g["level"] - 1) * 0.04) * float(g.get("fusion_mult") or 1.0)
     return {
         "dmg":   round(g["dmg"]   * scale),
         "luck":  round(g["luck"]  * scale),
@@ -22277,6 +22295,57 @@ async def cmd_equip_guardian(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await update.message.reply_text(
         f"{g['emoji']} Equipped <b>{g['name']}</b> — {g['power']}\n<i>{g['desc']}</i>",
         parse_mode="HTML")
+
+
+# ── /fuseguardian ─────────────────────────────────────────────────────────────
+async def cmd_fuse_guardian(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Fuse two owned guardians. The first becomes the fused guardian and its
+    stats are multiplied by ×1.65 (up to ×1.7 when fused again); the second is
+    consumed."""
+    _guardian_db_init()
+    uid = update.effective_user.id
+    args = context.args or []
+    if len(args) < 2 or not args[0].isdigit() or not args[1].isdigit():
+        await update.message.reply_text(
+            "🧬 <b>GUARDIAN FUSION</b>\n\n"
+            "Usage: <code>/fuseguardian &lt;id1&gt; &lt;id2&gt;</code>\n"
+            "Fuse two different owned guardians. The first becomes the fused guardian "
+            "with <b>×1.65</b> stats; the second is consumed. Fuse again to push it to ×1.7.\n"
+            "Rival pairs (e.g. Naruto + Sasuke, Goku + Vegeta) get the biggest boost.",
+            parse_mode="HTML")
+        return
+    a, b = int(args[0]), int(args[1])
+    if a == b or a not in GUARDIAN_BY_ID or b not in GUARDIAN_BY_ID:
+        await update.message.reply_text("❌ Choose two different valid guardian IDs (see /guardians).")
+        return
+    conn = get_db("ZNX.db")
+    ra = conn.execute("SELECT COALESCE(fusion_mult,1.0) FROM user_guardians "
+                      "WHERE user_id=? AND guardian_id=?", (uid, a)).fetchone()
+    rb = conn.execute("SELECT level FROM user_guardians WHERE user_id=? AND guardian_id=?",
+                      (uid, b)).fetchone()
+    if not ra or not rb:
+        await update.message.reply_text("❌ You must own <b>both</b> guardians to fuse them.", parse_mode="HTML")
+        return
+    cur_mult = float(ra[0] or 1.0)
+    if cur_mult >= 1.7:
+        await update.message.reply_text("❌ That guardian is already fully fused (max ×1.7).")
+        return
+    new_mult = 1.7 if cur_mult > 1.0 else 1.65
+    ga, gb = GUARDIAN_BY_ID[a], GUARDIAN_BY_ID[b]
+    conn.execute("DELETE FROM user_guardians WHERE user_id=? AND guardian_id=?", (uid, b))
+    conn.execute("UPDATE guardian_equipped SET guardian_id=? WHERE user_id=? AND guardian_id=?",
+                 (a, uid, b))
+    conn.execute("UPDATE user_guardians SET fusion_mult=?, fused_with=? "
+                 "WHERE user_id=? AND guardian_id=?",
+                 (new_mult, f"{gb['name']} Lv{rb[0]}", uid, a))
+    conn.commit()
+    await update.message.reply_text(
+        f"🧬 <b>FUSION COMPLETE!</b>\n\n"
+        f"{ga['emoji']} <b>{ga['name']}</b> absorbed {gb['emoji']} <b>{gb['name']}</b>.\n"
+        f"New fusion power: <b>×{new_mult:.2f}</b> on all guardian stats.\n"
+        f"Equip it with <code>/equipguardian {a}</code>.",
+        parse_mode="HTML")
+
 
 # ── /chapters ─────────────────────────────────────────────────────────────────
 # ── Chapter stage data — original-series trainers & bosses ────────────────────
@@ -42953,7 +43022,6 @@ def _eg_init() -> None:
         ("shadow_egg", "🌑 Corrupted Shadow Egg", _price(40000), 2, "egg"),
         ("master_ball", "🟣 Smuggled Master Ball", _price(150000), 2, "master"),
         ("ancient_ball", "🔮 Smuggled Ancient Ball", _price(260000), 1, "ancient"),
-        ("simple_shiny", "🧪 Basic Shiny Serum", _price(35000), 3, "simpleshiny"),
     ]
     # Ultra-rare contraband: ₹500,000 – ₹1,000,000 (price scales with value).
     ultra_seed = [
@@ -43088,6 +43156,7 @@ def _eg_market_reset_stock() -> None:
     except sqlite3.OperationalError:
         pass
     conn.execute("UPDATE eg_market SET base_price=price WHERE base_price IS NULL")
+    conn.execute("DELETE FROM eg_market WHERE item='simple_shiny'")
     conn.execute("UPDATE eg_market SET stock=0")
     cats = [r[0] for r in conn.execute(
         "SELECT DISTINCT category FROM eg_market WHERE category IS NOT NULL "
@@ -49534,6 +49603,21 @@ async def clanraid_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                                     reply_markup=_clan_raid_keyboard(update.effective_user.id), parse_mode="HTML")
 
 
+_CLAN_RAID_COOLDOWN = 7 * 86400
+
+
+def _clan_raid_cooldown_left(cid: int) -> int:
+    try:
+        nxt = int(_eg_meta_get(f"clan_raid_next_{cid}", "0") or 0)
+    except Exception:
+        nxt = 0
+    return max(0, nxt - int(time.time()))
+
+
+def _clan_raid_set_cooldown(cid: int, until_ts: int) -> None:
+    _eg_meta_set(f"clan_raid_next_{cid}", int(until_ts))
+
+
 async def clanstartraid_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     clan = _eg_clan_of(update.effective_user.id)
     if not clan:
@@ -49544,6 +49628,16 @@ async def clanstartraid_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
     if _clan_raid_active(clan[0]):
         await update.message.reply_text("Your clan already has an active raid.")
+        return
+    _cd_left = _clan_raid_cooldown_left(clan[0])
+    if _cd_left > 0:
+        _h = _cd_left // 3600
+        _d, _hh = _h // 24, _h % 24
+        await update.message.reply_text(
+            f"⏳ Your clan raid is on a <b>7-day cooldown</b>.\n"
+            f"Ready in <b>{_d}d {_hh}h</b>.\n"
+            "Only an admin can reset it early with <code>/resetclanraid</code>.",
+            parse_mode="HTML")
         return
     args = list(context.args)
     hp = 2_000_000
@@ -49557,6 +49651,7 @@ async def clanstartraid_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                  "VALUES(?,?,?,?,?,?,?,?,?)",
                  (clan[0], boss, hp, hp, "active", update.effective_user.id, now, now + 3600, cfg_raw))
     conn.commit()
+    _clan_raid_set_cooldown(clan[0], now + _CLAN_RAID_COOLDOWN)
     text = f"🏰 <b>CLAN RAID STARTED!</b>\n[{clan[2]}] {clan[1]} → <b>{boss}</b> · {hp:,} HP\nUse /clanraid to fight."
     await update.message.reply_text(text, parse_mode="HTML")
     for mid, _role in conn.execute("SELECT user_id,role FROM eg_clan_members WHERE clan_id=?", (clan[0],)).fetchall():
@@ -49564,6 +49659,42 @@ async def clanstartraid_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             await context.bot.send_message(chat_id=mid, text=text, parse_mode="HTML")
         except Exception:
             pass
+
+
+async def resetclanraid_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin-only: clear the 7-day clan-raid cooldown so a clan can raid again."""
+    user = update.effective_user
+    try:
+        admin_ok = _ap_is_admin(user.id)
+    except Exception:
+        admin_ok = False
+    if not admin_ok:
+        await update.message.reply_text("❌ Admins only.")
+        return
+    args = context.args or []
+    clan = None
+    if args:
+        token = " ".join(args).strip()
+        if token.isdigit():
+            row = _eg_db().execute("SELECT id,name,tag FROM eg_clans WHERE id=?", (int(token),)).fetchone()
+            if row:
+                clan = row
+        if not clan:
+            row = _eg_clan_by_name(token)
+            if row:
+                clan = row
+    if not clan:
+        own = _eg_clan_of(user.id)
+        if own:
+            clan = (own[0], own[1], own[2])
+    if not clan:
+        await update.message.reply_text(
+            "Usage: <code>/resetclanraid &lt;clan name or id&gt;</code>", parse_mode="HTML")
+        return
+    _clan_raid_set_cooldown(int(clan[0]), 0)
+    await update.message.reply_text(
+        f"✅ Clan-raid cooldown reset for [{clan[2]}] <b>{clan[1]}</b>. They can raid again now.",
+        parse_mode="HTML")
 
 
 async def clanraidattack_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -50590,7 +50721,7 @@ def register_endgame_handlers(application: Application) -> None:
         ("party", party_cmd), ("parties", party_cmd), ("bank", bank_cmd),
         ("market", trading_cmd), ("trademarket", trading_cmd), ("trading", trading_cmd),
         ("raidprize", raidprize_cmd), ("clanraid", clanraid_cmd),
-        ("clanstartraid", clanstartraid_cmd), ("clanraidattack", clanraidattack_cmd),
+        ("clanstartraid", clanstartraid_cmd), ("clanraidattack", clanraidattack_cmd), ("resetclanraid", resetclanraid_cmd),
         ("clanraidprize", clanraidprize_cmd), ("clanpanel", clanpanel_cmd),
         ("clanannounce", clanannounce_cmd), ("raidpanel", raidpanel_cmd),
     ]:
@@ -51147,6 +51278,7 @@ def main() -> None:
     application.add_handler(CommandHandler("guardians", cmd_guardians))
     application.add_handler(CommandHandler("guardian", cmd_guardian))
     application.add_handler(CommandHandler("equipguardian", cmd_equip_guardian))
+    application.add_handler(CommandHandler("fuseguardian", cmd_fuse_guardian))
     application.add_handler(CommandHandler("chapters", cmd_chapters))
     application.add_handler(CommandHandler("chapterrefresh", chapter_refresh_cmd))
     application.add_handler(CommandHandler("gymrefresh", gym_refresh_cmd))
