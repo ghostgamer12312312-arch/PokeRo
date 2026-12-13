@@ -8521,13 +8521,13 @@ def roll_shiny(user_id: int | None = None) -> bool:
     """Returns True if this spawn should be shiny. 1/4000 normally, 1/1000
     while a Shiny Spray is active, and 3× the spray rate while a Black Market
     Shiny Catalyst Serum is active."""
-    chance = SHINY_CHANCE
+    chance = 1.0 / _rate_int("shiny_denom", int(round(1 / SHINY_CHANCE)))
     if user_id is not None:
         try:
             if _buff_active(user_id, "shinyspray"):
-                chance = SHINY_SPRAY_CHANCE
+                chance = 1.0 / _rate_int("spray_denom", int(round(1 / SHINY_SPRAY_CHANCE)))
             if _buff_active(user_id, "shiny_serum"):
-                chance = min(1.0, SHINY_SPRAY_CHANCE * 3)
+                chance = min(1.0, (1.0 / _rate_int("spray_denom", int(round(1 / SHINY_SPRAY_CHANCE)))) * 3)
         except Exception:
             pass
     return random.random() < chance
@@ -8802,11 +8802,13 @@ async def _hunt_inner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     _fresh = get_user(user.id) or profile or {}
     _leg_prog = int(_fresh.get("legendary_hunt_progress") or 0)
     _anc_prog = int(_fresh.get("ancient_hunt_progress") or 0)
-    if _anc_prog >= ANCIENT_HUNT_THRESHOLD:
+    _anc_thr = _rate_int("ancient_threshold", ANCIENT_HUNT_THRESHOLD)
+    _leg_thr = _rate_int("legendary_threshold", LEGENDARY_HUNT_THRESHOLD)
+    if _anc_prog >= _anc_thr:
         rarity = "ancient"
         pokemon_id = random.choice(ANCIENT_SLUGS)
         update_user(user.id, ancient_hunt_progress=0)
-    elif _leg_prog >= LEGENDARY_HUNT_THRESHOLD:
+    elif _leg_prog >= _leg_thr:
         rarity = "legendary"
         _rare_pool = _gencode_legendary_pool()
         pokemon_id = random.choice(_rare_pool)
@@ -17391,7 +17393,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• /guessboard — global Guessboard top 10\n"
         "• /vip — VIP Pass shop & status\n"
         "• /givetm — gift a TM to another trainer\n"
-        "• /mines <bet> <bombs> [rr|gc] — Mines gambling (50–10,000; 8–20 bombs)\n"
+        "• /mines &lt;bet&gt; &lt;bombs&gt; [rr|gc] — Mines gambling (50–10,000; 8–20 bombs)\n"
         "• /clan — Clans & guilds\n"
         "• /tournament — Grand Championship\n"
         "• /tourrules — admin: team limits (legendary/ancient/rarity/dual-type/duplicates)\n\n"
@@ -17441,7 +17443,10 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             _parts.append(_cur)
         return _parts
     for _chunk_msg in _chunk(text):
-        await update.message.reply_text(_chunk_msg, parse_mode="HTML")
+        try:
+            await update.message.reply_text(_chunk_msg, parse_mode="HTML")
+        except Exception:
+            await update.message.reply_text(re.sub(r"<[^>]+>", "", _chunk_msg))
     try:
         cmds = set()
         for group in context.application.handlers.values():
@@ -41217,7 +41222,7 @@ def _rarity_boost_values(level, ivs, moves, tag: str, types=None):
 
 # ── Frost-variant helpers ─────────────────────────────────────────────────────
 def _winter_roll_frost() -> bool:
-    return _winter_active() and random.random() < 0.15
+    return _winter_active() and (random.random() * 100) < _rate_get("frost_pct", 15)
 
 
 # ── Glacial Gacha data (38 custom event Pokémon) ──────────────────────────────
@@ -42800,6 +42805,59 @@ def _eg_meta_set(key: str, value) -> None:
         "INSERT INTO eg_meta(key,value) VALUES(?,?) "
         "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value)))
     conn.commit()
+
+
+# ── Live-tunable spawn/drop rate config (managed from /manager) ──────────────
+def _rate_get(key: str, default) -> float:
+    try:
+        return float(_eg_meta_get("rate_" + key, str(default)) or default)
+    except Exception:
+        return float(default)
+
+
+def _rate_set(key: str, value) -> None:
+    _eg_meta_set("rate_" + key, value)
+
+
+def _rate_int(key: str, default) -> int:
+    return max(1, int(round(_rate_get(key, default))))
+
+
+RATE_DEFAULTS = {
+    "legendary_threshold": 5000,
+    "ancient_threshold": 25000,
+    "shiny_denom": 4000,
+    "spray_denom": 1000,
+    "frost_pct": 15,
+    "dynamax_denom": 500,
+    "stone_multiplier": 1.0,
+    "crate_denom": 250,
+    "egg_denom": 300,
+}
+
+RATE_PRESETS = {
+    "legendary_threshold": [500, 1000, 2500, 5000, 10000],
+    "ancient_threshold": [1000, 5000, 10000, 25000, 50000],
+    "shiny_denom": [100, 500, 1000, 2000, 4000, 8000],
+    "spray_denom": [10, 50, 100, 500, 1000],
+    "frost_pct": [5, 10, 15, 25, 50],
+    "dynamax_denom": [50, 100, 250, 500, 1000],
+    "stone_multiplier": [0.5, 1, 2, 5, 10],
+    "crate_denom": [50, 100, 250, 500, 1000],
+    "egg_denom": [50, 100, 300, 500, 1000],
+}
+
+RATE_LABELS = {
+    "legendary_threshold": "🌟 Legendary every N won hunts",
+    "ancient_threshold": "🏛 Ancient every N won hunts",
+    "shiny_denom": "✨ Shiny 1-in-N",
+    "spray_denom": "🧴 Shiny Spray 1-in-N",
+    "frost_pct": "❄️ Frost-variant %",
+    "dynamax_denom": "⚡ Dynamax Orb 1-in-N wins",
+    "stone_multiplier": "💎 Stone drop multiplier",
+    "crate_denom": "🎁 PokéCrate 1-in-N",
+    "egg_denom": "🥚 Egg 1-in-N",
+}
 
 
 def _eg_init() -> None:
