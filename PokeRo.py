@@ -44792,6 +44792,120 @@ def _eg_ct_set_allowance(cid: int, uid: int, item: str, limit_qty: int) -> None:
     conn.commit()
 
 
+def _eg_cash_row(cid: int, uid: int):
+    conn = _eg_db()
+    conn.execute("CREATE TABLE IF NOT EXISTS eg_clan_cash_members("
+                 "clan_id INTEGER, user_id INTEGER, deposited INTEGER DEFAULT 0, "
+                 "withdrawn INTEGER DEFAULT 0, withdraw_limit INTEGER DEFAULT 0, "
+                 "PRIMARY KEY(clan_id,user_id))")
+    r = conn.execute("SELECT deposited,withdrawn,withdraw_limit FROM eg_clan_cash_members "
+                     "WHERE clan_id=? AND user_id=?", (cid, uid)).fetchone()
+    if not r:
+        conn.execute("INSERT OR IGNORE INTO eg_clan_cash_members(clan_id,user_id) VALUES(?,?)",
+                     (cid, uid))
+        conn.commit()
+        r = (0, 0, 0)
+    return tuple(int(x or 0) for x in r)
+
+
+def _eg_cash_deposit(cid: int, uid: int, amt: int) -> tuple[bool, str]:
+    amt = int(amt)
+    if amt <= 0:
+        return False, "Amount must be positive."
+    p = get_user(uid) or {}
+    if int(p.get("rorupee") or 0) < amt:
+        return False, "You don't have that many personal RoRupees."
+    increment_user(uid, rorupee=-amt)
+    conn = _eg_db()
+    conn.execute("UPDATE eg_clans SET vault=vault+?, xp=xp+? WHERE id=?", (amt, amt // 100, cid))
+    conn.execute("INSERT INTO eg_clan_cash_members(clan_id,user_id,deposited) VALUES(?,?,?) "
+                 "ON CONFLICT(clan_id,user_id) DO UPDATE SET deposited=deposited+excluded.deposited",
+                 (cid, uid, amt))
+    conn.commit()
+    return True, f"Deposited {amt:,} into the clan bank."
+
+
+def _eg_cash_withdrawable(cid: int, uid: int) -> int:
+    _dep, wd, lim = _eg_cash_row(cid, uid)
+    return max(0, lim - wd)
+
+
+def _eg_cash_withdraw(cid: int, uid: int, amt: int) -> tuple[int, str]:
+    amt = int(amt)
+    if amt <= 0:
+        return 0, "Amount must be positive."
+    rem = _eg_cash_withdrawable(cid, uid)
+    if rem <= 0:
+        return 0, "You have no withdrawal allowance yet. Ask the leader/co-leader to set one."
+    vrow = _eg_db().execute("SELECT vault FROM eg_clans WHERE id=?", (cid,)).fetchone()
+    vault = int(vrow[0]) if vrow else 0
+    take = min(amt, rem, vault)
+    if take <= 0:
+        return 0, "The clan bank is empty."
+    conn = _eg_db()
+    conn.execute("UPDATE eg_clans SET vault=vault-? WHERE id=?", (take, cid))
+    conn.execute("UPDATE eg_clan_cash_members SET withdrawn=withdrawn+? "
+                 "WHERE clan_id=? AND user_id=?", (take, cid, uid))
+    conn.commit()
+    increment_user(uid, rorupee=take)
+    return take, f"Withdrew {take:,} from the clan bank."
+
+
+def _eg_cash_set_limit(cid: int, uid: int, n: int) -> None:
+    _eg_cash_row(cid, uid)
+    conn = _eg_db()
+    conn.execute("UPDATE eg_clan_cash_members SET withdraw_limit=? "
+                 "WHERE clan_id=? AND user_id=?", (int(n), cid, uid))
+    conn.commit()
+
+
+_EG_CASH_LIMIT_CHOICES = (0, 1000, 5000, 10000, 50000, 100000, 500000)
+
+
+def _eg_cash_withdraw_keyboard(uid: int, cid: int) -> InlineKeyboardMarkup:
+    rem = _eg_cash_withdrawable(cid, uid)
+    kb = []
+    row = []
+    for amt in (1000, 5000, 10000, 50000, 100000):
+        if amt <= rem:
+            row.append(InlineKeyboardButton(f"{amt:,}", callback_data=f"egclan:twddo:{uid}:{amt}"))
+        if len(row) == 3:
+            kb.append(row); row = []
+    if row:
+        kb.append(row)
+    if rem > 0:
+        kb.append([InlineKeyboardButton(f"💰 Max ({rem:,})", callback_data=f"egclan:twddo:{uid}:{rem}")])
+    kb.append([InlineKeyboardButton("⬅️ Treasury", callback_data=f"egclan:treasury:{uid}")])
+    return InlineKeyboardMarkup(kb)
+
+
+def _eg_cash_members_keyboard(uid: int, cid: int) -> InlineKeyboardMarkup:
+    rows = _eg_db().execute("SELECT user_id,role FROM eg_clan_members WHERE clan_id=? "
+                            "ORDER BY role", (cid,)).fetchall()
+    kb = []
+    for mid, role in rows:
+        nm = (get_user(mid) or {}).get("trainer_name") or str(mid)
+        _d, _w, lim = _eg_cash_row(cid, mid)
+        kb.append([InlineKeyboardButton(f"{nm} ({role}) · limit {lim:,}",
+                                        callback_data=f"egclan:twdlim:{uid}:{mid}")])
+    kb.append([InlineKeyboardButton("⬅️ Treasury", callback_data=f"egclan:treasury:{uid}")])
+    return InlineKeyboardMarkup(kb)
+
+
+def _eg_cash_limit_choices_keyboard(uid: int, mid: int) -> InlineKeyboardMarkup:
+    rows = []
+    cur = []
+    for n in _EG_CASH_LIMIT_CHOICES:
+        cur.append(InlineKeyboardButton(f"{n:,}",
+                                        callback_data=f"egclan:twdlimset:{uid}:{mid}:{n}"))
+        if len(cur) == 3:
+            rows.append(cur); cur = []
+    if cur:
+        rows.append(cur)
+    rows.append([InlineKeyboardButton("⬅️ Members", callback_data=f"egclan:twdlimm:{uid}")])
+    return InlineKeyboardMarkup(rows)
+
+
 def _eg_ct_text(uid: int) -> str:
     row = _eg_clan_of(uid)
     if not row:
@@ -44801,6 +44915,11 @@ def _eg_ct_text(uid: int) -> str:
              f"💶 Clan vault: <b>{int(vault):,}</b> RoRupees",
              f"👤 Your role: <b>{role}</b>",
              ""]
+    _dep, _wd, _lim = _eg_cash_row(cid, uid)
+    _left = max(0, _lim - _wd)
+    lines.append(f"🧾 <b>Your bank:</b> deposited {_dep:,} · withdrawn {_wd:,}")
+    lines.append(f"🏧 Withdraw allowance: <b>{_left:,}</b> left of {_lim:,}")
+    lines.append("")
     rows = dict(_eg_ct_rows(cid))
     if rows:
         lines.append("<b>Stored items:</b>")
@@ -44829,9 +44948,13 @@ def _eg_ct_keyboard(uid: int) -> InlineKeyboardMarkup:
     cid = row[0]
     officer = _eg_ct_is_officer(row)
     kb = []
+    kb.append([InlineKeyboardButton("💶 Deposit 10,000", callback_data=f"egclan:tdepcash:{uid}:10000"),
+               InlineKeyboardButton("💶 Deposit 50,000", callback_data=f"egclan:tdepcash:{uid}:50000")])
+    _left = _eg_cash_withdrawable(cid, uid)
+    kb.append([InlineKeyboardButton(f"🏧 Withdraw (limit left {_left:,})",
+                                    callback_data=f"egclan:twdmenu:{uid}")])
     if officer:
-        kb.append([InlineKeyboardButton("💶 Add 10,000", callback_data=f"egclan:tdepcash:{uid}:10000"),
-                   InlineKeyboardButton("💶 Add 50,000", callback_data=f"egclan:tdepcash:{uid}:50000")])
+        kb.append([InlineKeyboardButton("⚙️ Set Withdraw Limits", callback_data=f"egclan:twdlimm:{uid}")])
         kb.append([InlineKeyboardButton("📦 Deposit Items", callback_data=f"egclan:tdepmenu:{uid}")])
         kb.append([InlineKeyboardButton("⚙️ Set Claim Limits", callback_data=f"egclan:tallowm:{uid}")])
     kb.append([InlineKeyboardButton("🎁 Claim Items", callback_data=f"egclan:tclaim:{uid}")])
@@ -45281,19 +45404,64 @@ async def eg_clan_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         await q.edit_message_text(_eg_ct_text(uid), parse_mode="HTML", reply_markup=_eg_ct_keyboard(uid))
         return
     if action == "tdepcash":
-        if not _eg_ct_is_officer(row):
-            await q.answer("Only the leader/co-leader can add to the treasury.", show_alert=True)
-            return
         amt = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 10000
-        p = get_user(uid) or {}
-        if int(p.get("rorupee") or 0) < amt:
-            await q.answer("You do not have enough personal RoRupees.", show_alert=True)
+        ok, msg = _eg_cash_deposit(row[0], uid, amt)
+        await q.answer(msg, show_alert=not ok)
+        if ok:
+            await q.edit_message_text(_eg_ct_text(uid), parse_mode="HTML", reply_markup=_eg_ct_keyboard(uid))
+        return
+    if action == "twdmenu":
+        if _eg_cash_withdrawable(row[0], uid) <= 0:
+            await q.answer("You have no withdrawal allowance yet. Ask the leader/co-leader.",
+                           show_alert=True)
             return
-        increment_user(uid, rorupee=-amt)
-        conn = _eg_db()
-        conn.execute("UPDATE eg_clans SET vault=vault+?, xp=xp+? WHERE id=?", (amt, amt // 100, row[0]))
-        conn.commit()
-        await q.answer(f"Added {amt:,} RoRupees to the treasury!", show_alert=True)
+        await q.answer()
+        await q.edit_message_text(
+            "🏧 <b>WITHDRAW FROM CLAN BANK</b>\n\n"
+            f"Your allowance left: <b>{_eg_cash_withdrawable(row[0], uid):,}</b> RoRupees.\n"
+            "Only what the leader/co-leader allowed can be withdrawn.",
+            parse_mode="HTML", reply_markup=_eg_cash_withdraw_keyboard(uid, row[0]))
+        return
+    if action == "twddo":
+        amt = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+        took, msg = _eg_cash_withdraw(row[0], uid, amt)
+        await q.answer(msg, show_alert=(took <= 0))
+        await q.edit_message_text(_eg_ct_text(uid), parse_mode="HTML", reply_markup=_eg_ct_keyboard(uid))
+        return
+    if action == "twdlimm":
+        if not _eg_ct_is_officer(row):
+            await q.answer("Only the leader/co-leader can set withdraw limits.", show_alert=True)
+            return
+        await q.answer()
+        await q.edit_message_text(
+            "⚙️ <b>SET WITHDRAW LIMITS</b>\n\nPick a member, then their lifetime cash-withdraw allowance. Default is 0.",
+            parse_mode="HTML", reply_markup=_eg_cash_members_keyboard(uid, row[0]))
+        return
+    if action == "twdlim":
+        if not _eg_ct_is_officer(row):
+            await q.answer("Only the leader/co-leader can set withdraw limits.", show_alert=True)
+            return
+        mid = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else uid
+        mem = _eg_db().execute("SELECT user_id FROM eg_clan_members WHERE clan_id=? AND user_id=?",
+                               (row[0], mid)).fetchone()
+        if not mem:
+            await q.answer("That trainer is not in this clan.", show_alert=True)
+            return
+        nm = (get_user(mid) or {}).get("trainer_name") or str(mid)
+        await q.answer()
+        await q.edit_message_text(
+            f"⚙️ <b>WITHDRAW LIMIT FOR {nm}</b>\n\nChoose the total RoRupees they may ever withdraw. Default 0.",
+            parse_mode="HTML", reply_markup=_eg_cash_limit_choices_keyboard(uid, mid))
+        return
+    if action == "twdlimset":
+        if not _eg_ct_is_officer(row):
+            await q.answer("Only the leader/co-leader can set withdraw limits.", show_alert=True)
+            return
+        mid = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else uid
+        n = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
+        _eg_cash_set_limit(row[0], mid, n)
+        nm = (get_user(mid) or {}).get("trainer_name") or str(mid)
+        await q.answer(f"Withdraw limit for {nm} set to {n:,}.", show_alert=True)
         await q.edit_message_text(_eg_ct_text(uid), parse_mode="HTML", reply_markup=_eg_ct_keyboard(uid))
         return
     if action == "tdepmenu":
