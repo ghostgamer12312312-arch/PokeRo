@@ -2486,20 +2486,55 @@ def _camp_in_cooldown(user_id: int) -> bool:
     data = _camp_get_user_active(user_id)
     return bool(data and data["camp_cooldown_end"] > _camp_now_ts())
 
+
+def _camp_in_camp_pokemon(user_id: int):
+    """Return (pokemon_db_id, name) for a Pokémon flagged in_camp=1, else None.
+
+    user_pokemon.in_camp is the source of truth used by battle/start guards, so
+    the camp commands must consult it too — otherwise a desync between the
+    `users` camp_* columns and this flag leaves a Pokémon stuck "in camp" while
+    /leavecamp claims there is none."""
+    conn = sqlite3.connect("ZNX.db")
+    try:
+        row = conn.execute(
+            "SELECT id, pokemon_name FROM user_pokemon "
+            "WHERE user_id=? AND in_camp=1 ORDER BY COALESCE(camp_start_time,0) DESC LIMIT 1",
+            (user_id,)).fetchone()
+    finally:
+        conn.close()
+    return row
+
+
+def _camp_heal_user(user_id: int):
+    """Re-sync the users.camp_* columns from a stray user_pokemon.in_camp flag."""
+    data = _camp_get_user_active(user_id)
+    if data and data.get("camp_pokemon_id"):
+        return data
+    found = _camp_in_camp_pokemon(user_id)
+    if not found:
+        return data
+    pid = found[0]
+    row = _camp_get_pokemon_row(pid, user_id)
+    if not row:
+        return data
+    start = int(row[7] or _camp_now_ts())
+    end = int(row[8] or (start + CAMP_DURATION_SECONDS))
+    upd = {"camp_pokemon_id": pid, "camp_start_time": start, "camp_end_time": end}
+    if not data or not data.get("camp_gift_schedule"):
+        upd["camp_gift_schedule"] = json.dumps(_camp_generate_schedule(start))
+    update_user(user_id, **upd)
+    return _camp_get_user_active(user_id)
+
 def _camp_generate_schedule(start_ts: int) -> list[int]:
-    total = random.randint(CAMP_GIFT_MIN, CAMP_GIFT_MAX)
-    day_counts = [2, 2, 2]
-    for _ in range(total - 6):
-        day_counts[random.randrange(3)] += 1
+    """One discovery roll every hour for the full 3-day camp stay."""
+    start_ts = int(start_ts)
+    end_ts = start_ts + CAMP_DURATION_SECONDS
     schedule = []
-    day = 24 * 60 * 60
-    for i, count in enumerate(day_counts):
-        win_start = start_ts + i * day
-        win_end = win_start + day
-        low = win_start + 30 * 60
-        high = max(low + 60, win_end - 30 * 60)
-        schedule.extend(sorted(random.randint(low, high) for _ in range(max(1, count))))
-    return sorted(schedule)
+    t = start_ts + 3600
+    while t < end_ts:
+        schedule.append(t)
+        t += 3600
+    return schedule
 
 def _camp_mega_stone_for(species_name: str) -> str | None:
     """Return a compatible Mega Stone for *species_name* with a 1-in-10,000 chance.
@@ -2534,6 +2569,108 @@ async def _camp_send_discovery_dm(bot, user_id: int, caption: str):
         )
     except Exception as e:
         logger.error(f"Camp discovery DM failed for {user_id}: {e}")
+
+
+def _camp_add_stone(user_id: int, stone: str) -> None:
+    conn = get_db("ZNX.db")
+    try:
+        conn.execute(
+            "INSERT INTO user_stones (user_id, stone_name, quantity) VALUES (?, ?, 1) "
+            "ON CONFLICT(user_id, stone_name) DO UPDATE SET quantity = quantity + 1",
+            (user_id, stone))
+        conn.commit()
+    finally:
+        pass
+
+
+def _camp_roll_reward(user_id: int, species_name: str) -> str:
+    """One hourly camp discovery.
+
+    Tiered treasure: Low (common), Medium (rare), High (very very rare — insane
+    rewards). Items include Poké Balls, Rare Candy, TMs, boosts, RoRupees,
+    Master Balls and, exceptionally, a compatible Mega Stone."""
+    roll = random.random()
+    lines: list[str] = []
+
+    if roll < 0.003:                      # 0.3% — HIGH / insane
+        lines.append("💎 <b>HIGH TREASURE!</b>")
+        choice = random.choice(["master", "tm", "rupees", "candy", "shiny", "orb"])
+        if choice == "master":
+            increment_user(user_id, master_ball=1)
+            lines.append("🟣 Master Ball ×1")
+        elif choice == "tm":
+            tm = random.choice(sorted(TM_DATA))
+            _grant_tm(user_id, tm, 1)
+            lines.append(f"📀 TM{tm:03d} {TM_DATA[tm]['move'].replace('-', ' ').title()}")
+        elif choice == "rupees":
+            amt = random.randint(10000, 25000)
+            increment_user(user_id, rorupee=amt)
+            lines.append(f"💰 {amt:,} RoRupees")
+        elif choice == "candy":
+            amt = random.randint(10, 30)
+            increment_user(user_id, candy=amt)
+            lines.append(f"🍬 Rare Candy ×{amt}")
+        elif choice == "shiny":
+            try:
+                _eg_item_add(user_id, "shiny_serum", 1)
+                lines.append("🧪 Shiny Catalyst Serum ×1")
+            except Exception:
+                increment_user(user_id, candy=20)
+                lines.append("🍬 Rare Candy ×20")
+        else:
+            increment_user(user_id, dynamax_orb=1)
+            lines.append("⚡ Dynamax Orb ×1")
+        ms = _camp_mega_stone_for(species_name)
+        if ms:
+            _camp_add_stone(user_id, ms)
+            lines.append(f"🪨 <b>Mega Stone!</b> {ms} ×1")
+        return "\n".join(lines)
+
+    if roll < 0.06:                       # 6% — MEDIUM
+        lines.append("🎁 <b>Medium Treasure</b>")
+        choice = random.choice(["tm", "balls", "candy", "rupees", "boost"])
+        if choice == "tm":
+            tm = random.choice(sorted(TM_DATA))
+            _grant_tm(user_id, tm, 1)
+            lines.append(f"📀 TM{tm:03d} {TM_DATA[tm]['move'].replace('-', ' ').title()}")
+        elif choice == "balls":
+            amt = random.randint(5, 15)
+            increment_user(user_id, ultraballs=amt)
+            lines.append(f"🔵 Ultra Ball ×{amt}")
+        elif choice == "candy":
+            amt = random.randint(3, 8)
+            increment_user(user_id, candy=amt)
+            lines.append(f"🍬 Rare Candy ×{amt}")
+        elif choice == "rupees":
+            amt = random.randint(1500, 4500)
+            increment_user(user_id, rorupee=amt)
+            lines.append(f"💰 {amt:,} RoRupees")
+        else:
+            amt = random.randint(2, 4)
+            increment_user(user_id, boost=amt)
+            lines.append(f"⚡ Boost ×{amt}")
+        return "\n".join(lines)
+
+    # ~94% — LOW
+    kind = random.choice(["pokeballs", "greatballs", "ultraballs", "candy",
+                          "berry", "vitamin", "rorupee"])
+    if kind == "pokeballs":
+        amt, name = random.randint(5, 25), "Regular Ball"
+    elif kind == "greatballs":
+        amt, name = random.randint(3, 15), "Great Ball"
+    elif kind == "ultraballs":
+        amt, name = random.randint(1, 10), "Ultra Ball"
+    elif kind == "candy":
+        amt, name = random.randint(1, 3), "Rare Candy"
+    elif kind == "berry":
+        amt, name = random.randint(1, 4), "Berry"
+    elif kind == "vitamin":
+        amt, name = random.randint(1, 2), "Vitamin"
+    else:
+        amt, name = random.randint(100, 800), "RoRupee"
+    increment_user(user_id, **{kind: amt})
+    lines.append(f"🎁 {name} ×{amt}")
+    return "\n".join(lines)
 
 async def _camp_distribute_due_rewards(application: Application):
     now = _camp_now_ts()
@@ -2639,61 +2776,17 @@ async def _camp_distribute_due_rewards(application: Application):
             species_name = p_row[2]
 
             for ts in due:
-                # ── Normal camp reward (always given) ─────────────────────────
-                reward_kind = random.choice([
-                    "pokeballs", "greatballs", "ultraballs", "repeatballs", "nestballs",
-                    "duskballs", "candy", "berry", "vitamin", "boost", "rorupee"
-                ])
-                if reward_kind == "pokeballs":
-                    amt = random.randint(5, 25)
-                    reward_name = "Regular Ball"
-                elif reward_kind == "greatballs":
-                    amt = random.randint(3, 15)
-                    reward_name = "Great Ball"
-                elif reward_kind == "ultraballs":
-                    amt = random.randint(1, 10)
-                    reward_name = "Ultra Ball"
-                elif reward_kind == "repeatballs":
-                    amt = random.randint(1, 8)
-                    reward_name = "Repeat Ball"
-                elif reward_kind == "nestballs":
-                    amt = random.randint(1, 8)
-                    reward_name = "Nest Ball"
-                elif reward_kind == "duskballs":
-                    amt = random.randint(1, 6)
-                    reward_name = "Dusk Ball"
-                elif reward_kind == "candy":
-                    amt = random.randint(1, 3)
-                    reward_name = "Rare Candy"
-                elif reward_kind == "berry":
-                    amt = random.randint(1, 4)
-                    reward_name = "Berry"
-                elif reward_kind == "vitamin":
-                    amt = random.randint(1, 2)
-                    reward_name = "Vitamin"
-                elif reward_kind == "boost":
-                    amt = random.randint(1, 2)
-                    reward_name = "Boost"
-                else:
-                    amt = random.randint(100, 800)
-                    reward_name = "RoRupee"
-                increment_user(user_id, **{reward_kind: amt})
-
-                reward_display = f"🎁 {reward_name} ×{amt}"
-
-                # ── Mega Stone rare bonus (0.01 % / 1-in-10,000 — independent) ─
-                # Only Mega-capable Pokémon are eligible; finding a stone does NOT
-                # replace the normal reward, reset cooldowns, or affect the schedule.
-                mega_stone = _camp_mega_stone_for(species_name)
-                if mega_stone:
-                    conn3 = get_db("ZNX.db")
-                    conn3.execute(
-                        "INSERT INTO user_stones (user_id, stone_name, quantity) VALUES (?, ?, 1) "
-                        "ON CONFLICT(user_id, stone_name) DO UPDATE SET quantity = quantity + 1",
-                        (user_id, mega_stone),
-                    )
-                    conn3.commit()
-                    reward_display += f"\n<b>Mega Stone found!</b> {mega_stone} ×1"
+                reward_display = _camp_roll_reward(user_id, species_name)
+                # Small bond gain on every discovery for the camped Pokémon.
+                try:
+                    connb = get_db("ZNX.db")
+                    connb.execute(
+                        "UPDATE user_pokemon SET pokemon_bond=MIN(10000, COALESCE(pokemon_bond,0)+?) "
+                        "WHERE id=? AND user_id=?",
+                        (random.randint(5, 20), camp_pokemon_id, user_id))
+                    connb.commit()
+                except Exception:
+                    pass
 
                 remaining_schedule = [x for x in schedule if x > ts]
                 # gifts_given increment must read the CURRENT cached value,
@@ -2705,7 +2798,7 @@ async def _camp_distribute_due_rewards(application: Application):
                 discovery_caption = (
                     f"🎉 <b><u>Discovery!</u></b>\n\n"
                     f"<blockquote>Your {pokemon_name} explored the area and found:</blockquote>{reward_display}\n\n"
-                    f"<i>Added to your inventory</i>"
+                    f"<i>Added to your inventory · ❤️ Bond +</i>"
                 )
                 await _camp_send_discovery_dm(application.bot, user_id, discovery_caption)
                 if not schedule:
@@ -2794,6 +2887,7 @@ async def camp_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("❌ You need to register first. Use /start")
         return
 
+    _camp_heal_user(user.id)
     if _camp_is_active(user.id):
         data = _camp_get_user_active(user.id)
         remaining = _camp_remaining((data["camp_end_time"] or 0) - _camp_now_ts())
@@ -2825,6 +2919,7 @@ async def camp_name_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if update.effective_chat.id != pending_chat_id:
         return
 
+    _camp_heal_user(user.id)
     if _camp_is_active(user.id):
         await update.message.reply_text("Your Pokémon is already in Camp.")
         return
@@ -2924,6 +3019,7 @@ async def camp_yes_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if row[6]:
         await query.answer("This Pokémon is already in the Camp.", show_alert=True)
         return
+    _camp_heal_user(user.id)
     if _camp_is_active(user.id):
         await query.answer("You already have an active Camp.", show_alert=True)
         return
@@ -2983,16 +3079,21 @@ async def leavecamp(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         _dm_kbd = InlineKeyboardMarkup([[InlineKeyboardButton("Open Bot DM", url=_dm_url())]])
         await update.message.reply_text("❌ This command only works in private chat.", reply_markup=_dm_kbd)
         return
-    data = _camp_get_user_active(user.id)
-    if not data or not data["camp_pokemon_id"]:
+    data = _camp_heal_user(user.id)
+    pkmn_id = (data or {}).get("camp_pokemon_id") or 0
+    if not pkmn_id:
+        found = _camp_in_camp_pokemon(user.id)
+        if found:
+            pkmn_id = found[0]
+    if not pkmn_id:
         await update.message.reply_text("You don't have any Pokémon in Camp.")
         return
 
-    p_row = _camp_get_pokemon_row(data["camp_pokemon_id"], user.id)
+    p_row = _camp_get_pokemon_row(pkmn_id, user.id)
     pokemon_name = p_row[3] if p_row else "your Pokémon"
 
     conn = get_db("ZNX.db")
-    conn.execute("UPDATE user_pokemon SET in_camp = 0, camp_start_time = 0, camp_end_time = 0 WHERE id = ? AND user_id = ?", (data["camp_pokemon_id"], user.id))
+    conn.execute("UPDATE user_pokemon SET in_camp = 0, camp_start_time = 0, camp_end_time = 0 WHERE id = ? AND user_id = ?", (pkmn_id, user.id))
     conn.commit()
     update_user(
         user.id,
@@ -43402,13 +43503,18 @@ def _eg_market_reset_stock() -> None:
     conn.execute("UPDATE eg_market SET base_price=price WHERE base_price IS NULL")
     conn.execute("DELETE FROM eg_market WHERE item='simple_shiny'")
     conn.execute("UPDATE eg_market SET stock=0")
+    # Stones & ancient relics are auction/tournament exclusive — never stock them.
+    conn.execute(
+        "UPDATE eg_market SET stock=0 WHERE COALESCE(category,'') IN ('stones','ancient') "
+        "OR effect LIKE 'stone:%' OR effect LIKE 'mega%' OR effect LIKE 'ancient%'")
     cats = [r[0] for r in conn.execute(
         "SELECT DISTINCT category FROM eg_market WHERE category IS NOT NULL "
-        "AND category != 'stones'").fetchall()]
+        "AND category NOT IN ('stones','ancient')").fetchall()]
     for cat in cats:
         rows = conn.execute(
             "SELECT item, max_stock, base_price FROM eg_market WHERE category=? "
-            "ORDER BY RANDOM() LIMIT 10", (cat,)).fetchall()
+            "AND effect NOT LIKE 'stone:%' AND effect NOT LIKE 'mega%' "
+            "AND effect NOT LIKE 'ancient%' ORDER BY RANDOM() LIMIT 10", (cat,)).fetchall()
         for item, mx, bp in rows:
             price = int(round(float(bp or 0) * 1.5))
             conn.execute("UPDATE eg_market SET stock=?, price=? WHERE item=?",
@@ -43419,7 +43525,6 @@ def _eg_market_reset_stock() -> None:
 _EG_MARKET_CATS = {
     "ultra": "🌟 Ultra-Rare Contraband",
     "orbs": "🔥 G-Max Orbs",
-    "ancient": "🏛 Ancient Relics",
     "moves": "📘 TMs & Tutor Scrolls",
     "rare": "💎 Rare Contraband",
 }
@@ -43428,7 +43533,10 @@ _EG_MARKET_CATS = {
 _EG_MARKET_PAGE_SIZE = 6
 
 
-_BM_EXCLUSIVE_TO_AUCTION = "effect NOT LIKE 'stone:%'"
+_BM_EXCLUSIVE_TO_AUCTION = (
+    "effect NOT LIKE 'stone:%' AND effect NOT LIKE 'mega%' "
+    "AND effect NOT LIKE 'ancient%' AND COALESCE(category,'') NOT IN ('stones','ancient')"
+)
 
 
 def _eg_market_page_rows(category: str, page: int = 1):
