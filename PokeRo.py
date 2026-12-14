@@ -8672,6 +8672,13 @@ def _ensure_custom_images_table(conn) -> None:
         "CREATE TABLE IF NOT EXISTS custom_images ("
         "name TEXT PRIMARY KEY, url TEXT NOT NULL, updated_at INTEGER NOT NULL)"
     )
+    # Older installs created this table with a (scope,key,file_id) schema.
+    # Add the name/url columns so both layouts can coexist without data loss.
+    for _col, _ddl in (("name", "TEXT"), ("url", "TEXT"), ("updated_at", "INTEGER")):
+        try:
+            conn.execute(f"ALTER TABLE custom_images ADD COLUMN {_col} {_ddl}")
+        except sqlite3.OperationalError:
+            pass
 
 
 def get_custom_image(name):
@@ -8703,11 +8710,13 @@ def set_custom_image(name, url) -> None:
     conn = sqlite3.connect("ZNX.db")
     try:
         _ensure_custom_images_table(conn)
-        conn.execute(
-            "INSERT INTO custom_images (name, url, updated_at) VALUES (?, ?, ?) "
-            "ON CONFLICT(name) DO UPDATE SET url = excluded.url, updated_at = excluded.updated_at",
-            (key, str(url).strip(), int(time.time())),
-        )
+        cur = conn.execute(
+            "UPDATE custom_images SET url=?, updated_at=? WHERE name=?",
+            (str(url).strip(), int(time.time()), key))
+        if cur.rowcount == 0:
+            conn.execute(
+                "INSERT INTO custom_images (name, url, updated_at) VALUES (?, ?, ?)",
+                (key, str(url).strip(), int(time.time())))
         conn.commit()
     finally:
         conn.close()
@@ -17536,9 +17545,14 @@ BOT_COMMANDS = [
         BotCommand("hatch", "🐣 Incubate / hatch an egg"),
         BotCommand("tmlist", "📀 Browse all TMs"),
         BotCommand("fuseguardian", "🧬 Fuse two guardians (×1.65–1.7 stats)"),
+        BotCommand("setguardianimg", "🖼️ Admin: set guardian/fused image (reply photo)"),
         BotCommand("simpleshiny", "🧪 Make a plain Pokémon shiny (serum)"),
         BotCommand("shinyancient", "🌈 Make an Ancient Pokémon a Shiny Ancient"),
         BotCommand("auctionpanel", "🔨 Admin: auction house control panel"),
+        BotCommand("auction", "🏛 Auction house — status, lots, join"),
+        BotCommand("bid", "💸 Bid on the live auction lot"),
+        BotCommand("mybids", "📜 See your auction bids"),
+        BotCommand("watchlist", "👀 Watch auction lots"),
         BotCommand("tourpanel", "⚔️ Admin: tournament control panel"),
         BotCommand("bmrefund", "💸 Admin: refund Black Market purchases"),
         BotCommand("resetclanraid", "🏰 Admin: clear a clan's raid cooldown"),
@@ -17580,7 +17594,9 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• /guardian — guardian details\n"
         "• /equipguardian — equip a guardian\n"
         "• /fuseguardian &lt;id1&gt; &lt;id2&gt; — fuse two guardians (×1.65–1.7 stats)\n"
-        "• /guardianhelp — guardian guide\n\n"
+        "• /guardianhelp — guardian guide\n"
+        "• /setguardianimg &lt;name|id&gt; (reply photo) — set a guardian image\n"
+        "• /setguardianimg fused &lt;id1&gt; &lt;id2&gt; (reply photo) — fused image\n\n"
         "🛒 <b>SHOP &amp; ECONOMY</b>\n"
         "• /romart — PokeRo market\n"
         "• /buy and /sell — trade items\n"
@@ -17609,6 +17625,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• /simpleshiny — Basic Shiny Serum (plain Pokémon only)\n"
         "• /shinyancient — make an Ancient Pokémon a Shiny Ancient (5 Prisms)\n"
         "• /auctionpanel — admin auction control panel\n"
+        "• /auction — auction status & join · /bid &lt;amt&gt; · /mybids · /watchlist\n"
         "• /tourpanel — admin tournament control panel\n"
         "• /bmrefund — admin: refund Black Market purchases (+10k)\n"
         "• /bounty — Outlaw bounty board\n"
@@ -22550,7 +22567,7 @@ async def cmd_guardians(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         else:
             ch = 5 + (g["id"] - 1) * 2
             lines.append(f"🔒 {g['emoji']} <b>{g['name']}</b> — clear <b>Chapter {ch}</b> final stage")
-    lines.append("\n<i>Use /guardian for stats · /equipguardian &lt;no&gt; · /chapters to progress</i>")
+    lines.append("\n<i>Use /guardian &lt;id&gt; for image &amp; stats · /equipguardian &lt;no&gt; · /chapters to progress</i>")
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
 # ── /guardian (stats of one or equipped) ─────────────────────────────────────
@@ -22572,7 +22589,8 @@ async def cmd_guardian(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
     g = GUARDIAN_BY_ID[gid]
     row = conn.execute(
-        "SELECT level, exp FROM user_guardians WHERE user_id=? AND guardian_id=?",
+        "SELECT level, exp, COALESCE(fusion_mult,1.0), COALESCE(fused_with,'') "
+        "FROM user_guardians WHERE user_id=? AND guardian_id=?",
         (user.id, gid)).fetchone()
     if not row:
         ch = 5 + (gid - 1) * 2
@@ -22582,27 +22600,35 @@ async def cmd_guardian(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             f"Obtain by clearing <b>Chapter {ch}</b> final stage (/chapters).",
             parse_mode="HTML")
         return
-    lvl, exp = row
+    lvl, exp, fmult, fwith = row
     need = _guardian_exp_needed(lvl)
-    scale = 1.0 + (lvl - 1) * 0.04
+    scale = (1.0 + (lvl - 1) * 0.04) * float(fmult or 1.0)
     eq = conn.execute("SELECT guardian_id FROM guardian_equipped WHERE user_id=?", (user.id,)).fetchone()
     equipped = "✅ Equipped" if eq and eq[0] == gid else "▫️ Not equipped"
     bar_len = 10
     filled = int(exp / need * bar_len) if need else 0
     bar = "█" * filled + "░" * (bar_len - filled)
+    fused_line = ""
+    if float(fmult or 1.0) > 1.0 and fwith:
+        fused_line = f"🧬 Fused with <b>{html.escape(str(fwith))}</b> — power ×{float(fmult):.2f}\n"
     text = (
         f"{g['emoji']} <b><u>{g['name']}</u></b> — {g['anime']}\n"
         f"Power: <b>{g['power']}</b>\n"
         f"{g['desc']}\n\n"
         f"Level: <b>{lvl}</b>/{GUARDIAN_MAX_LEVEL}  {equipped}\n"
-        f"EXP: [{bar}] {exp}/{need}\n\n"
+        f"EXP: [{bar}] {exp}/{need}\n"
+        f"{fused_line}\n"
         f"⚔️ Extra Damage: <b>+{round(g['dmg']*scale)}%</b>\n"
         f"🍀 Hunt Luck: <b>+{round(g['luck']*scale)}%</b>\n"
         f"🎯 Catch Rate: <b>+{round(g['catch']*scale)}%</b>\n"
         f"📈 EXP Gain: <b>+{round(g['exp']*scale)}%</b>\n\n"
         f"<i>Level up via /hunt, /safari, /challenge and /chapters.</i>"
     )
-    _g_img = get_custom_image(g['name'])
+    _g_img = None
+    if float(fmult or 1.0) > 1.0 and fwith:
+        _g_img = (get_custom_image(f"fused {g['name']} {fwith}")
+                  or get_custom_image(f"fused {fwith} {g['name']}"))
+    _g_img = _g_img or get_custom_image(g['name']) or get_custom_image(str(g['id']))
     if _g_img:
         try:
             await update.message.reply_photo(_g_img, caption=text, parse_mode="HTML")
@@ -22682,7 +22708,7 @@ async def cmd_fuse_guardian(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                  (a, uid, b))
     conn.execute("UPDATE user_guardians SET fusion_mult=?, fused_with=? "
                  "WHERE user_id=? AND guardian_id=?",
-                 (new_mult, f"{gb['name']} Lv{rb[0]}", uid, a))
+                 (new_mult, f"{gb['name']}", uid, a))
     conn.commit()
     await update.message.reply_text(
         f"🧬 <b>FUSION COMPLETE!</b>\n\n"
@@ -52948,16 +52974,87 @@ async def _set_custom_image(update, context, scope: str, label: str):
         await update.message.reply_text(f"❌ Reply to a photo to set the image for {label} <b>{name}</b>.",
                                         parse_mode="HTML"); return
     photo = (update.message.photo or src.photo)[-1]
-    _custom_images_init()
-    conn = sqlite3.connect("ZNX.db")
     try:
-        conn.execute("INSERT INTO custom_images(scope,key,file_id,updated_at) VALUES(?,?,?,?) "
-                     "ON CONFLICT(scope,key) DO UPDATE SET file_id=excluded.file_id,updated_at=excluded.updated_at",
-                     (scope, name.strip().lower(), photo.file_id, int(time.time())))
-        conn.commit()
-    finally:
-        conn.close()
-    await update.message.reply_text(f"✅ Saved {label} image for <b>{name}</b>.", parse_mode="HTML")
+        set_custom_image(name, photo.file_id)
+    except Exception as e:
+        await update.message.reply_text(f"❌ Could not save image: {e}")
+        return
+    await update.message.reply_text(
+        f"✅ <b>Image saved</b> for {label} <b>{name}</b>.\n"
+        f"<i>It will now appear wherever {name} is shown.</i>",
+        parse_mode="HTML")
+
+
+async def setguardianimg_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin: reply to a photo to set a guardian's (or fused pair's) image."""
+    if not _ap_is_admin(update.effective_user.id):
+        await update.message.reply_text("Owner/Admin only.")
+        return
+    args = context.args or []
+    if not args:
+        await update.message.reply_text(
+            "🖼️ <b><u>SET GUARDIAN IMAGE</u></b>\n\n"
+            "Reply to a photo with one of:\n\n"
+            "• <code>/setguardianimg &lt;name or id&gt;</code>\n"
+            "   ↳ <i>single guardian</i>\n"
+            "• <code>/setguardianimg fused &lt;id1&gt; &lt;id2&gt;</code>\n"
+            "   ↳ <i>fused form of two guardians</i>\n\n"
+            "Examples:\n"
+            "<code>/setguardianimg 1</code>\n"
+            "<code>/setguardianimg Naruto</code>\n"
+            "<code>/setguardianimg fused 1 2</code>\n\n"
+            "<i>Use /guardians to see IDs and names.</i>",
+            parse_mode="HTML")
+        return
+
+    src = update.message.reply_to_message
+    photo_sizes = update.message.photo or (src.photo if src else None)
+    if not photo_sizes:
+        await update.message.reply_text(
+            "❌ <b>Reply to a photo</b> with this command so I can save it.",
+            parse_mode="HTML")
+        return
+    photo = photo_sizes[-1]
+
+    if args[0].lower() == "fused":
+        if len(args) < 3 or not args[1].isdigit() or not args[2].isdigit():
+            await update.message.reply_text(
+                "Usage: reply to a photo with <code>/setguardianimg fused &lt;id1&gt; &lt;id2&gt;</code>",
+                parse_mode="HTML")
+            return
+        a, b = int(args[1]), int(args[2])
+        ga, gb = GUARDIAN_BY_ID.get(a), GUARDIAN_BY_ID.get(b)
+        if not ga or not gb:
+            await update.message.reply_text("❌ Guardian IDs must be valid (see /guardians).")
+            return
+        set_custom_image(f"fused {ga['name']} {gb['name']}", photo.file_id)
+        await update.message.reply_text(
+            f"✅ <b>Fused image saved</b>\n\n"
+            f"{ga['emoji']} <b>{ga['name']}</b>\n➕\n{gb['emoji']} <b>{gb['name']}</b>\n\n"
+            f"<i>It will show automatically when these two are fused.</i>",
+            parse_mode="HTML")
+        return
+
+    raw = " ".join(args).strip()
+    g = None
+    if raw.isdigit():
+        g = GUARDIAN_BY_ID.get(int(raw))
+    else:
+        g = next((x for x in GUARDIANS if x["name"].lower() == raw.lower()), None)
+        if not g:
+            g = next((x for x in GUARDIANS if raw.lower() in x["name"].lower()), None)
+    if not g:
+        await update.message.reply_text(
+            f"❌ No guardian found for <b>{html.escape(raw)}</b>.\nCheck names/IDs with /guardians.",
+            parse_mode="HTML")
+        return
+    set_custom_image(g["name"], photo.file_id)
+    set_custom_image(str(g["id"]), photo.file_id)
+    await update.message.reply_text(
+        f"✅ <b>Guardian image saved</b>\n\n"
+        f"{g['emoji']} <b>{g['name']}</b> · <code>#{g['id']}</code>\n\n"
+        f"<i>View it with /guardian {g['id']}</i>",
+        parse_mode="HTML")
 
 
 async def setpokeimg_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -53040,6 +53137,50 @@ async def auctionpanel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     finally:
         conn.close()
     await update.message.reply_text(text, reply_markup=_auction_panel_kb(), parse_mode="HTML")
+
+
+async def auction_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Public auction entry point. Admins get the panel; everyone sees status."""
+    if _ac_admin(update.effective_user.id):
+        await auctionpanel_cmd(update, context)
+        return
+    conn = _ac_db()
+    try:
+        sess = _ac_session(conn, AUCTION_GROUP_ID)
+        if not sess:
+            await update.message.reply_text(
+                "🏛 <b><u>AUCTION HOUSE</u></b>\n\n"
+                "No auction is live right now.\n"
+                "Watch the auction group — the host will post a registration button.\n\n"
+                "<i>Tap the join button to register, then bid with /bid &lt;amount&gt;.</i>",
+                parse_mode="HTML")
+            return
+        active = conn.execute(
+            "SELECT * FROM auction_lots WHERE chat_id=? AND status='ACTIVE'",
+            (AUCTION_GROUP_ID,)).fetchone()
+        queued = conn.execute(
+            "SELECT COUNT(*) FROM auction_lots WHERE chat_id=? AND status='QUEUED'",
+            (AUCTION_GROUP_ID,)).fetchone()[0]
+        joined = conn.execute(
+            "SELECT 1 FROM auction_bidders WHERE chat_id=? AND user_id=?",
+            (AUCTION_GROUP_ID, update.effective_user.id)).fetchone()
+        lines = ["🏛 <b><u>AUCTION HOUSE</u></b>", ""]
+        lines.append(f"Session: <b>{html.escape(str(sess['title'] or 'Auction'))}</b>")
+        lines.append(f"Status: <b>{sess['status']}</b> · Queued lots: <b>{queued}</b>")
+        if sess["entry_fee"]:
+            lines.append(f"Entry fee: <b>{int(sess['entry_fee']):,} ₹</b>")
+        if active:
+            lines.append("")
+            lines.append(f"🔴 Live: <b>{html.escape(str(active['title']))}</b>")
+            lines.append(f"Current bid: <b>{int(active['current_bid'] or 0):,} ₹</b>")
+            left = max(0, int(active['ends_at'] or 0) - int(time.time()))
+            lines.append(f"Ends in: <b>{_camp_remaining(left)}</b>")
+        lines.append("")
+        lines.append("✅ Registered" if joined else "Tap the registration button to join.")
+        lines.append("<i>Bid with /bid &lt;amount&gt; · /mybids · /watchlist</i>")
+        await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+    finally:
+        conn.close()
 
 
 async def _ac_render_panel(q, chat_id):
@@ -53312,6 +53453,7 @@ async def tourpanel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def register_auction_handlers(application):
     application.add_handler(CommandHandler("setpokeimg", setpokeimg_cmd))
+    application.add_handler(CommandHandler("setguardianimg", setguardianimg_cmd))
     application.add_handler(CommandHandler("setbossimg", setbossimg_cmd))
     application.add_handler(CommandHandler("setclanbossimg", setclanbossimg_cmd))
     application.add_handler(CommandHandler("listcustomimages", listcustomimages_cmd))
@@ -53322,6 +53464,7 @@ def register_auction_handlers(application):
     application.add_handler(CommandHandler("gvorb", gvorb_cmd))
     application.add_handler(CommandHandler("gvvip", gvvip_cmd))
     application.add_handler(CommandHandler("auctionpanel", auctionpanel_cmd))
+    application.add_handler(CommandHandler("auction", auction_cmd))
     application.add_handler(CommandHandler("tourpanel", tourpanel_cmd))
     application.add_handler(CallbackQueryHandler(aucp_callback, pattern="^aucp:"))
     application.add_handler(MessageHandler(
