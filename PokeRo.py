@@ -3298,6 +3298,7 @@ async def _hunt_award_win_drops(user_id: int, trainer_name: str, bot) -> None:
     }
     async with HUNT_RARE_LOCK:
         increment_user(user_id, hunt_win_count=1)
+        _quest_add(user_id, "hunt", 1)
         # Dynamax Orb: common-ish special drop (1 in 500 wins), no broadcast.
         if random.randint(1, 500) == 1:
             increment_user(user_id, dynamax_orb=1)
@@ -17332,6 +17333,120 @@ async def ping_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         pass
 
 
+BOT_COMMANDS = [
+        BotCommand("start", "🚀 Start your Pokémon journey"),
+        BotCommand("help", "📖 Full command guide"),
+        BotCommand("myinventory", "🎒 Check your bag and items"),
+        BotCommand("stats", "📊 Active Pokémon stats"),
+        BotCommand("hunt", "🌿 Explore tall grass"),
+        BotCommand("safari", "🏕️ Enter the Safari Zone"),
+        BotCommand("exit", "🚪 Leave the Safari Zone"),
+        BotCommand("daily", "🎁 Claim daily rewards"),
+        BotCommand("balance", "💰 Wallet and Poké Ball pouch"),
+        BotCommand("spin", "🎡 Free prize wheel every 12h"),
+        BotCommand("work", "💼 Work for RoRupees every 2h"),
+        BotCommand("fish", "🎣 Fish for rewards every 30m"),
+        BotCommand("profile", "🎴 Compact trainer profile"),
+        BotCommand("gym", "🏟️ Battle the 8 Kanto Gym Leaders"),
+        BotCommand("duel", "🥊 Quick duel vs a random trainer"),
+        BotCommand("starterkit", "🎉 One-time welcome starter kit"),
+        BotCommand("redeem", "🎟️ Redeem reward codes"),
+        BotCommand("travel", "🗺️ Travel to another region"),
+        BotCommand("evolve", "🧬 Evolve a Pokémon"),
+        BotCommand("release", "🕊️ Release a Pokémon"),
+        BotCommand("open", "📂 Open hunt menu"),
+        BotCommand("close", "📁 Close hunt menu"),
+        BotCommand("romart", "🛒 Open the PokeRo market"),
+        BotCommand("buy", "💰 Buy an item"),
+        BotCommand("sell", "💸 Sell an item"),
+        BotCommand("berry", "🍓 Use a Berry"),
+        BotCommand("vitamin", "💊 Use a Vitamin"),
+        BotCommand("boost", "⚡ Use a Boost"),
+        BotCommand("candy", "🍬 Use a Rare Candy"),
+        BotCommand("expcharm", "🍀 Activate an EXP Charm (1.5× EXP)"),
+        BotCommand("shinyspray", "✨ Activate a Shiny Spray (boosted shiny odds)"),
+        BotCommand("give", "🤝 Send RoRupees (reply to a user)"),
+        BotCommand("myteam", "🛡️ Manage battle teams"),
+        BotCommand("mypokemons", "🐾 View your collection"),
+        BotCommand("sort", "🔀 Customize Pokémon sorting"),
+        BotCommand("display", "🖼️ Customize Pokémon display"),
+        BotCommand("trade", "🔄 Trade a Pokémon (reply to a user)"),
+        BotCommand("camp", "⛺ Send a Pokémon to Camp"),
+        BotCommand("leavecamp", "🏃 Take a Pokémon from Camp"),
+        BotCommand("challenge", "⚔️ Challenge another trainer"),
+        BotCommand("randomclash", "🥊 Random Lv100 battles"),
+        BotCommand("rpreview", "👀 Preview your RandomClash team"),
+        BotCommand("nickname", "✏️ Give a Pokémon a nickname"),
+        BotCommand("rofree", "🧹 Clear a stuck battle"),
+        BotCommand("chart", "📋 Type effectiveness chart"),
+        BotCommand("pokeballs", "🔴 Pokéball info and catch bonuses"),
+        BotCommand("bank", "🏦 Bank RoRupees and crystals"),
+        BotCommand("raidpanel", "🗂 Global + clan raid control panel"),
+        BotCommand("party", "🤝 Permanent party: create/join/invite"),
+        BotCommand("topnr", "💎 Top trainers by RoRupees"),
+        BotCommand("topdex", "📕 Top Pokémon owners"),
+        BotCommand("clanpanel", "⚙️ Manage clan image, links, roles"),
+        BotCommand("toprank", "🎖️ Top trainers by rank"),
+        BotCommand("topexp", "🌟 Top trainers by experience"),
+        BotCommand("referral", "🔗 Referral link and rewards"),
+        BotCommand("rename", "🪪 Request a name change"),
+        BotCommand("query", "📨 Bug report or feature request"),
+        BotCommand("ping", "🏓 Check bot latency"),
+        BotCommand("trading", "📈 Trading market: buy/sell commodities"),
+        BotCommand("guardians", "🛡️ List your guardians"),
+        BotCommand("guardian", "🛡️ Guardian stats (1-10)"),
+        BotCommand("equipguardian", "⚔️ Equip a guardian (1-10)"),
+        BotCommand("chapters", "📖 Play story chapters"),
+        BotCommand("guardianhelp", "❓ Guardian system help"),
+        BotCommand("useaura", "🔮 Use Guardian Tokens"),
+        BotCommand("dex", "📚 Collection catalogue"),
+        BotCommand("ancient", "⚡ Ancient Pokémon codex (20 forms)"),
+        BotCommand("lunarize", "🌙 Transform a Pokémon with a Lunar Stone"),
+        BotCommand("nurse", "🏥 Heal at the Pokémon Center"),
+        BotCommand("pc", "💻 Bill's PC storage"),
+        BotCommand("mysterygift", "🎁 Daily Mystery Gift"),
+        BotCommand("userid", "🆔 Get Telegram IDs"),
+        BotCommand("winter", "❄️ Eternal Frost event hub"),
+        BotCommand("gacha", "🎰 Glacial Gacha — 38 custom Pokémon"),
+        BotCommand("winterrank", "🏆 5-day Blitz leaderboard"),
+        BotCommand("wintermissions", "⚔️ Eternal Frost missions"),
+        BotCommand("boss", "🐉 Glacial Titan world raid"),
+        BotCommand("wintershop", "🏪 Sub-Zero Exchange"),
+        BotCommand("wintercrate", "📦 Open winter crates"),
+        BotCommand("tower", "🗼 Endless Shadow Tower"),
+        BotCommand("towerrank", "🏅 Tower leaderboard"),
+        BotCommand("globalraid", "🌋 Cataclysm global raid"),
+        BotCommand("raidrank", "🏆 Global raid damage rank"),
+        BotCommand("raidparty", "🤝 Create/join a raid squad"),
+        BotCommand("blackmarket", "🕵️ Limited-stock black market"),
+        BotCommand("bounty", "🎯 Outlaw bounty board"),
+        BotCommand("teampower", "💪 Team power breakdown & how to raise it"),
+        BotCommand("mines", "💣 Mines gambling — RR or Crystals"),
+        BotCommand("stones", "🪨 Stone guide: Mega + rare forms"),
+        BotCommand("guess", "❓ Start a guessing game"),
+        BotCommand("guessboard", "🏆 Global Guessboard top 10"),
+        BotCommand("vip", "🌟 VIP Pass shop & status"),
+        BotCommand("givetm", "📀 Gift a TM to another trainer"),
+        BotCommand("clan", "🏰 Clan / guild hub"),
+        BotCommand("tournament", "⚔️ Grand Champion tournament"),
+        BotCommand("crates", "🎁 View your PokéCrates"),
+        BotCommand("unbox", "📦 Open a PokéCrate"),
+        BotCommand("eggs", "🥚 View your eggs"),
+        BotCommand("hatch", "🐣 Incubate / hatch an egg"),
+        BotCommand("tmlist", "📀 Browse all TMs"),
+        BotCommand("fuseguardian", "🧬 Fuse two guardians (×1.65–1.7 stats)"),
+        BotCommand("simpleshiny", "🧪 Make a plain Pokémon shiny (serum)"),
+        BotCommand("shinyancient", "🌈 Make an Ancient Pokémon a Shiny Ancient"),
+        BotCommand("auctionpanel", "🔨 Admin: auction house control panel"),
+        BotCommand("tourpanel", "⚔️ Admin: tournament control panel"),
+        BotCommand("bmrefund", "💸 Admin: refund Black Market purchases"),
+        BotCommand("resetclanraid", "🏰 Admin: clear a clan's raid cooldown"),
+        BotCommand("mines", "💣 Mines gambling — RR or Crystals"),
+        BotCommand("ancient", "⚡ Ancient Pokémon codex"),
+        BotCommand("queue", "🎯 View the hunt queue"),
+    ]
+
+
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """📖 /help — categorized command guide."""
     text = (
@@ -17463,8 +17578,15 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             for handler in group:
                 if isinstance(handler, CommandHandler):
                     cmds.update(handler.commands)
-        cmd_lines = ["\n📜 <b><u>ALL REGISTERED COMMANDS</u></b>"]
-        cmd_lines += [f"• /{name}" for name in sorted(cmds)]
+        _desc = {c.command: c.description for c in BOT_COMMANDS}
+        described = [n for n in sorted(cmds) if n in _desc]
+        others = [n for n in sorted(cmds) if n not in _desc]
+        cmd_lines = ["\n📜 <b><u>COMMAND REFERENCE — WHAT EACH DOES</u></b>"]
+        for name in described:
+            cmd_lines.append(f"• <code>/{name}</code> — {_desc[name]}")
+        if others:
+            cmd_lines.append("\n<i>Other commands:</i> " +
+                             " · ".join(f"<code>/{n}</code>" for n in others))
         chunks, current = [], ""
         for line in cmd_lines:
             if len(current) + len(line) + 1 > 3500:
@@ -17475,7 +17597,10 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if current:
             chunks.append(current)
         for chunk in chunks:
-            await update.message.reply_text(chunk, parse_mode="HTML")
+            try:
+                await update.message.reply_text(chunk, parse_mode="HTML")
+            except Exception:
+                await update.message.reply_text(re.sub(r"<[^>]+>", "", chunk))
     except Exception as e:
         logger.warning(f"[HELP] dynamic command list failed: {e}")
 
@@ -19186,9 +19311,10 @@ def _quests_keyboard(user_id: int):
 
 
 async def quests_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    uid = update.effective_user.id
     await update.message.reply_text(
-        _quests_text(update.effective_user.id),
-        reply_markup=_quests_keyboard(update.effective_user.id), parse_mode="HTML")
+        _quests_text(uid),
+        reply_markup=_daily_keyboard_with_nav(uid), parse_mode="HTML")
 
 
 async def quest_claim_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -19227,6 +19353,225 @@ async def quest_claim_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     await q.answer(f"Claimed: {reward_text}", show_alert=True)
     try:
         await q.edit_message_text(_quests_text(uid), reply_markup=_quests_keyboard(uid), parse_mode="HTML")
+    except Exception:
+        pass
+
+
+# ── Weekly & Monthly quests ───────────────────────────────────────────────
+# (tracked_key, target, reward_text, reward_dict)
+WEEKLY_QUESTS = [
+    ("hunt", 100, "15,000 RoRupees", {"rupees": 15000}),
+    ("hunt", 250, "35,000 RoRupees", {"rupees": 35000}),
+    ("hunt", 500, "1 Epic PokéCrate", {"crate": "epic"}),
+    ("hunt", 900, "1 Legendary Egg", {"egg": "l"}),
+    ("hunt", 1200, "100,000 RoRupees", {"rupees": 100000}),
+    ("catch", 20, "12,000 RoRupees", {"rupees": 12000}),
+    ("catch", 40, "30,000 RoRupees", {"rupees": 30000}),
+    ("catch", 75, "1 Epic PokéCrate", {"crate": "epic"}),
+    ("catch", 120, "1 Legendary Egg", {"egg": "l"}),
+    ("catch", 180, "1 Super-Rare Egg", {"egg": "sr"}),
+    ("work", 5, "8,000 RoRupees", {"rupees": 8000}),
+    ("work", 12, "20,000 RoRupees", {"rupees": 20000}),
+    ("work", 20, "50 Rare Candy", {"candy": 50}),
+    ("fish", 15, "10,000 RoRupees", {"rupees": 10000}),
+    ("fish", 35, "25,000 RoRupees", {"rupees": 25000}),
+    ("fish", 60, "1 Rare PokéCrate", {"crate": "rare"}),
+    ("fish", 90, "80 Rare Candy", {"candy": 80}),
+    ("daily", 5, "10,000 RoRupees", {"rupees": 10000}),
+    ("daily", 7, "1 Epic PokéCrate", {"crate": "epic"}),
+    ("daily", 7, "1 Rare Egg", {"egg": "r"}),
+]
+MONTHLY_QUESTS = [
+    ("hunt", 600, "40,000 RoRupees", {"rupees": 40000}),
+    ("hunt", 1500, "100,000 RoRupees", {"rupees": 100000}),
+    ("hunt", 3000, "1 Epic PokéCrate", {"crate": "epic"}),
+    ("hunt", 5000, "1 Legendary Egg", {"egg": "l"}),
+    ("hunt", 8000, "500,000 RoRupees", {"rupees": 500000}),
+    ("hunt", 12000, "1 Super-Rare Egg", {"egg": "sr"}),
+    ("catch", 100, "30,000 RoRupees", {"rupees": 30000}),
+    ("catch", 250, "80,000 RoRupees", {"rupees": 80000}),
+    ("catch", 500, "1 Epic PokéCrate", {"crate": "epic"}),
+    ("catch", 800, "1 Legendary Egg", {"egg": "l"}),
+    ("catch", 1200, "300,000 RoRupees", {"rupees": 300000}),
+    ("catch", 2000, "800,000 RoRupees", {"rupees": 800000}),
+    ("work", 30, "20,000 RoRupees", {"rupees": 20000}),
+    ("work", 60, "60,000 RoRupees", {"rupees": 60000}),
+    ("work", 120, "200 Rare Candy", {"candy": 200}),
+    ("fish", 60, "40,000 RoRupees", {"rupees": 40000}),
+    ("fish", 150, "100,000 RoRupees", {"rupees": 100000}),
+    ("fish", 300, "1 Epic PokéCrate", {"crate": "epic"}),
+    ("daily", 20, "50,000 RoRupees", {"rupees": 50000}),
+    ("daily", 30, "1 Legendary Egg", {"egg": "l"}),
+]
+_PERIOD_LABELS = {"weekly": ("📅 WEEKLY QUESTS", 7), "monthly": ("🗓️ MONTHLY QUESTS", 30)}
+_PERIOD_LABEL_TXT = {"hunt": "Hunt wins", "catch": "Pokémon caught", "work": "Times worked",
+                     "fish": "Fish caught", "daily": "Daily rewards claimed"}
+
+
+def _quest_period_key(kind: str) -> str:
+    now = datetime.now(timezone.utc)
+    if kind == "weekly":
+        y, w, _ = now.isocalendar()
+        return f"W{y}-{w}"
+    return f"M{now.year}-{now.month}"
+
+
+def _quest_period_total(user_id: int, key: str, days: int) -> int:
+    _quests_init()
+    since = (datetime.now(timezone.utc) - timedelta(days=days - 1)).strftime("%Y-%m-%d")
+    conn = sqlite3.connect("ZNX.db")
+    try:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(progress),0) FROM user_quests "
+            "WHERE user_id=? AND quest_key=? AND day>=?",
+            (user_id, key, since)).fetchone()
+    finally:
+        conn.close()
+    return int(row[0] or 0)
+
+
+def _period_claims_init() -> None:
+    conn = sqlite3.connect("ZNX.db")
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS user_period_quests("
+            "user_id INTEGER NOT NULL, bucket TEXT NOT NULL, quest_id TEXT NOT NULL, "
+            "claimed INTEGER DEFAULT 0, PRIMARY KEY(user_id,bucket,quest_id))")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _period_claimed(user_id: int, bucket: str, qid: str) -> bool:
+    _period_claims_init()
+    conn = sqlite3.connect("ZNX.db")
+    try:
+        row = conn.execute(
+            "SELECT claimed FROM user_period_quests WHERE user_id=? AND bucket=? AND quest_id=?",
+            (user_id, bucket, qid)).fetchone()
+    finally:
+        conn.close()
+    return bool(row and row[0])
+
+
+def _grant_quest_reward(uid: int, reward: dict) -> None:
+    if "rupees" in reward:
+        increment_user(uid, rorupee=int(reward["rupees"]))
+    if "candy" in reward:
+        increment_user(uid, candy=int(reward["candy"]))
+    if "crate" in reward:
+        grant_crate(uid, reward["crate"], 1)
+    if "egg" in reward:
+        grant_egg(uid, reward["egg"], 1)
+
+
+def _period_defs(kind: str):
+    return WEEKLY_QUESTS if kind == "weekly" else MONTHLY_QUESTS
+
+
+def _period_glyph(kind: str) -> str:
+    return "w" if kind == "weekly" else "m"
+
+
+def _period_text(user_id: int, kind: str) -> str:
+    title, days = _PERIOD_LABELS[kind]
+    defs = _period_defs(kind)
+    bucket = _quest_period_key(kind)
+    lines = [f"<b><u>{title}</u></b> — {bucket}", ""]
+    for idx, (key, target, reward_text, _r) in enumerate(defs):
+        prog = min(_quest_period_total(user_id, key, days), target)
+        qid = f"{_period_glyph(kind)}{idx}"
+        if _period_claimed(user_id, bucket, qid):
+            status = "✅ Claimed"
+        elif prog >= target:
+            status = "🎁 Ready to claim!"
+        else:
+            status = f"({prog:,}/{target:,})"
+        label = _PERIOD_LABEL_TXT.get(key, key)
+        lines.append(f"• <b>{label} ×{target:,}</b> {status}\n  ↳ Reward: {reward_text}")
+    lines.append(f"\nResets {'every Monday' if kind == 'weekly' else 'on the 1st'} (UTC).")
+    return "\n".join(lines)
+
+
+def _period_keyboard(user_id: int, kind: str):
+    days = _PERIOD_LABELS[kind][1]
+    bucket = _quest_period_key(kind)
+    rows = []
+    for idx, (key, target, _rt, _r) in enumerate(_period_defs(kind)):
+        qid = f"{_period_glyph(kind)}{idx}"
+        if _period_claimed(user_id, bucket, qid):
+            continue
+        if _quest_period_total(user_id, key, days) >= target:
+            rows.append([InlineKeyboardButton(
+                f"🎁 Claim: {_PERIOD_LABEL_TXT.get(key, key)} ×{target:,}",
+                callback_data=f"qpclaim:{kind}:{idx}")])
+    rows.append([InlineKeyboardButton("⬅️ Daily", callback_data="qtab:daily"),
+                 InlineKeyboardButton("📅 Weekly", callback_data="qtab:weekly"),
+                 InlineKeyboardButton("🗓️ Monthly", callback_data="qtab:monthly")])
+    return InlineKeyboardMarkup(rows)
+
+
+def _daily_keyboard_with_nav(user_id: int):
+    base = _quests_keyboard(user_id)
+    rows = list(base.inline_keyboard) if base else []
+    rows.append([InlineKeyboardButton("📅 Weekly", callback_data="qtab:weekly"),
+                 InlineKeyboardButton("🗓️ Monthly", callback_data="qtab:monthly")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def quests_tab_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    uid = q.from_user.id
+    tab = q.data.split(":", 1)[1]
+    await q.answer()
+    if tab == "daily":
+        text, kb = _quests_text(uid), _daily_keyboard_with_nav(uid)
+    elif tab in _PERIOD_LABELS:
+        text, kb = _period_text(uid, tab), _period_keyboard(uid, tab)
+    else:
+        return
+    try:
+        await q.edit_message_text(text, reply_markup=kb, parse_mode="HTML")
+    except Exception:
+        pass
+
+
+async def quests_period_claim_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    uid = q.from_user.id
+    parts = q.data.split(":")
+    kind = parts[1]
+    idx = int(parts[2])
+    defs = _period_defs(kind)
+    bucket = _quest_period_key(kind)
+    if idx < 0 or idx >= len(defs):
+        await q.answer("Unknown quest.", show_alert=True)
+        return
+    key, target, reward_text, reward = defs[idx]
+    qid = f"{_period_glyph(kind)}{idx}"
+    if _period_claimed(uid, bucket, qid):
+        await q.answer("Already claimed.", show_alert=True)
+        return
+    if _quest_period_total(uid, key, _PERIOD_LABELS[kind][1]) < target:
+        await q.answer("Not ready yet — keep going!", show_alert=True)
+        return
+    _period_claims_init()
+    conn = sqlite3.connect("ZNX.db")
+    try:
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO user_period_quests(user_id,bucket,quest_id,claimed) "
+            "VALUES(?,?,?,1)", (uid, bucket, qid))
+        conn.commit()
+        if cur.rowcount <= 0:
+            await q.answer("Already claimed.", show_alert=True)
+            return
+    finally:
+        conn.close()
+    _grant_quest_reward(uid, reward)
+    await q.answer(f"Claimed: {reward_text}", show_alert=True)
+    try:
+        await q.edit_message_text(_period_text(uid, kind),
+                                  reply_markup=_period_keyboard(uid, kind), parse_mode="HTML")
     except Exception:
         pass
 
@@ -19301,108 +19646,7 @@ async def setup_commands(application: Application) -> None:
             BOT_USERNAME = application.bot.username
     except Exception:
         pass
-    commands = [
-        BotCommand("start", "🚀 Start your Pokémon journey"),
-        BotCommand("help", "📖 Full command guide"),
-        BotCommand("myinventory", "🎒 Check your bag and items"),
-        BotCommand("stats", "📊 Active Pokémon stats"),
-        BotCommand("hunt", "🌿 Explore tall grass"),
-        BotCommand("safari", "🏕️ Enter the Safari Zone"),
-        BotCommand("exit", "🚪 Leave the Safari Zone"),
-        BotCommand("daily", "🎁 Claim daily rewards"),
-        BotCommand("balance", "💰 Wallet and Poké Ball pouch"),
-        BotCommand("spin", "🎡 Free prize wheel every 12h"),
-        BotCommand("work", "💼 Work for RoRupees every 2h"),
-        BotCommand("fish", "🎣 Fish for rewards every 30m"),
-        BotCommand("profile", "🎴 Compact trainer profile"),
-        BotCommand("gym", "🏟️ Battle the 8 Kanto Gym Leaders"),
-        BotCommand("duel", "🥊 Quick duel vs a random trainer"),
-        BotCommand("starterkit", "🎉 One-time welcome starter kit"),
-        BotCommand("redeem", "🎟️ Redeem reward codes"),
-        BotCommand("travel", "🗺️ Travel to another region"),
-        BotCommand("evolve", "🧬 Evolve a Pokémon"),
-        BotCommand("release", "🕊️ Release a Pokémon"),
-        BotCommand("open", "📂 Open hunt menu"),
-        BotCommand("close", "📁 Close hunt menu"),
-        BotCommand("romart", "🛒 Open the PokeRo market"),
-        BotCommand("buy", "💰 Buy an item"),
-        BotCommand("sell", "💸 Sell an item"),
-        BotCommand("berry", "🍓 Use a Berry"),
-        BotCommand("vitamin", "💊 Use a Vitamin"),
-        BotCommand("boost", "⚡ Use a Boost"),
-        BotCommand("candy", "🍬 Use a Rare Candy"),
-        BotCommand("expcharm", "🍀 Activate an EXP Charm (1.5× EXP)"),
-        BotCommand("shinyspray", "✨ Activate a Shiny Spray (boosted shiny odds)"),
-        BotCommand("give", "🤝 Send RoRupees (reply to a user)"),
-        BotCommand("myteam", "🛡️ Manage battle teams"),
-        BotCommand("mypokemons", "🐾 View your collection"),
-        BotCommand("sort", "🔀 Customize Pokémon sorting"),
-        BotCommand("display", "🖼️ Customize Pokémon display"),
-        BotCommand("trade", "🔄 Trade a Pokémon (reply to a user)"),
-        BotCommand("camp", "⛺ Send a Pokémon to Camp"),
-        BotCommand("leavecamp", "🏃 Take a Pokémon from Camp"),
-        BotCommand("challenge", "⚔️ Challenge another trainer"),
-        BotCommand("randomclash", "🥊 Random Lv100 battles"),
-        BotCommand("rpreview", "👀 Preview your RandomClash team"),
-        BotCommand("nickname", "✏️ Give a Pokémon a nickname"),
-        BotCommand("rofree", "🧹 Clear a stuck battle"),
-        BotCommand("chart", "📋 Type effectiveness chart"),
-        BotCommand("pokeballs", "🔴 Pokéball info and catch bonuses"),
-        BotCommand("bank", "🏦 Bank RoRupees and crystals"),
-        BotCommand("raidpanel", "🗂 Global + clan raid control panel"),
-        BotCommand("party", "🤝 Permanent party: create/join/invite"),
-        BotCommand("topnr", "💎 Top trainers by RoRupees"),
-        BotCommand("topdex", "📕 Top Pokémon owners"),
-        BotCommand("clanpanel", "⚙️ Manage clan image, links, roles"),
-        BotCommand("toprank", "🎖️ Top trainers by rank"),
-        BotCommand("topexp", "🌟 Top trainers by experience"),
-        BotCommand("referral", "🔗 Referral link and rewards"),
-        BotCommand("rename", "🪪 Request a name change"),
-        BotCommand("query", "📨 Bug report or feature request"),
-        BotCommand("ping", "🏓 Check bot latency"),
-        BotCommand("trading", "📈 Trading market: buy/sell commodities"),
-        BotCommand("guardians", "🛡️ List your guardians"),
-        BotCommand("guardian", "🛡️ Guardian stats (1-10)"),
-        BotCommand("equipguardian", "⚔️ Equip a guardian (1-10)"),
-        BotCommand("chapters", "📖 Play story chapters"),
-        BotCommand("guardianhelp", "❓ Guardian system help"),
-        BotCommand("useaura", "🔮 Use Guardian Tokens"),
-        BotCommand("dex", "📚 Collection catalogue"),
-        BotCommand("ancient", "⚡ Ancient Pokémon codex (20 forms)"),
-        BotCommand("lunarize", "🌙 Transform a Pokémon with a Lunar Stone"),
-        BotCommand("nurse", "🏥 Heal at the Pokémon Center"),
-        BotCommand("pc", "💻 Bill's PC storage"),
-        BotCommand("mysterygift", "🎁 Daily Mystery Gift"),
-        BotCommand("userid", "🆔 Get Telegram IDs"),
-        BotCommand("winter", "❄️ Eternal Frost event hub"),
-        BotCommand("gacha", "🎰 Glacial Gacha — 38 custom Pokémon"),
-        BotCommand("winterrank", "🏆 5-day Blitz leaderboard"),
-        BotCommand("wintermissions", "⚔️ Eternal Frost missions"),
-        BotCommand("boss", "🐉 Glacial Titan world raid"),
-        BotCommand("wintershop", "🏪 Sub-Zero Exchange"),
-        BotCommand("wintercrate", "📦 Open winter crates"),
-        BotCommand("tower", "🗼 Endless Shadow Tower"),
-        BotCommand("towerrank", "🏅 Tower leaderboard"),
-        BotCommand("globalraid", "🌋 Cataclysm global raid"),
-        BotCommand("raidrank", "🏆 Global raid damage rank"),
-        BotCommand("raidparty", "🤝 Create/join a raid squad"),
-        BotCommand("blackmarket", "🕵️ Limited-stock black market"),
-        BotCommand("bounty", "🎯 Outlaw bounty board"),
-        BotCommand("teampower", "💪 Team power breakdown & how to raise it"),
-        BotCommand("mines", "💣 Mines gambling — RR or Crystals"),
-        BotCommand("stones", "🪨 Stone guide: Mega + rare forms"),
-        BotCommand("guess", "❓ Start a guessing game"),
-        BotCommand("guessboard", "🏆 Global Guessboard top 10"),
-        BotCommand("vip", "🌟 VIP Pass shop & status"),
-        BotCommand("givetm", "📀 Gift a TM to another trainer"),
-        BotCommand("clan", "🏰 Clan / guild hub"),
-        BotCommand("tournament", "⚔️ Grand Champion tournament"),
-        BotCommand("crates", "🎁 View your PokéCrates"),
-        BotCommand("unbox", "📦 Open a PokéCrate"),
-        BotCommand("eggs", "🥚 View your eggs"),
-        BotCommand("hatch", "🐣 Incubate / hatch an egg"),
-        BotCommand("tmlist", "📀 Browse all TMs"),
-    ]
+    commands = BOT_COMMANDS
     for _attempt in range(3):
         try:
             await application.bot.set_my_commands(commands)
@@ -51396,6 +51640,8 @@ def main() -> None:
     application.add_handler(CommandHandler("quests", quests_cmd))
     application.add_handler(CommandHandler("quest", quests_cmd))
     application.add_handler(CallbackQueryHandler(quest_claim_callback, pattern="^qclaim:"))
+    application.add_handler(CallbackQueryHandler(quests_tab_callback, pattern="^qtab:"))
+    application.add_handler(CallbackQueryHandler(quests_period_claim_callback, pattern="^qpclaim:"))
     application.add_handler(CommandHandler("titles", titles_cmd))
     application.add_handler(CommandHandler("settitle", settitle_cmd))
     application.add_handler(CallbackQueryHandler(winter_tutor_callback, pattern="^wtutor:"))
