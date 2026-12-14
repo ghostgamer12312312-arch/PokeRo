@@ -17504,8 +17504,8 @@ BOT_COMMANDS = [
         BotCommand("ping", "🏓 Check bot latency"),
         BotCommand("trading", "📈 Trading market: buy/sell commodities"),
         BotCommand("guardians", "🛡️ List your guardians"),
-        BotCommand("guardian", "🛡️ Guardian stats (1-10)"),
-        BotCommand("equipguardian", "⚔️ Equip a guardian (1-10)"),
+        BotCommand("guardian", "🛡️ Guardian stats (1-50)"),
+        BotCommand("equipguardian", "⚔️ Equip a guardian (1-50)"),
         BotCommand("chapters", "📖 Play story chapters"),
         BotCommand("guardianhelp", "❓ Guardian system help"),
         BotCommand("useaura", "🔮 Use Guardian Tokens"),
@@ -22225,7 +22225,7 @@ GUARDIANS: list[dict] = [
      "emoji": "🦊", "dmg": 9,  "luck": 12, "catch": 8,  "exp": 14,
      "desc": "Nine-Tails chakra — huge luck boost."},
     {"id": 5,  "name": "Ichigo Kurosaki",   "anime": "Bleach",            "power": "Bankai",
-     "emoji": " katana", "dmg": 14, "luck": 4,  "catch": 5,  "exp": 11,
+     "emoji": "🗡️", "dmg": 14, "luck": 4,  "catch": 5,  "exp": 11,
      "desc": "Spirit pressure — cuts through defenses."},
     {"id": 6,  "name": "Monkey D. Luffy",   "anime": "One Piece",         "power": "Gear 5",
      "emoji": "🌴", "dmg": 11, "luck": 9,  "catch": 7,  "exp": 13,
@@ -22272,6 +22272,101 @@ GUARDIANS: list[dict] = [
     {"id": 20, "name": "Light Yagami",      "anime": "Death Note",        "power": "Death Note",
      "emoji": "📓", "dmg": 18, "luck": 8,  "catch": 7,  "exp": 12,
      "desc": "Name written — devastating damage."},
+    # ── Expansion roster (IDs 21–50) ─────────────────────────────────────────
+    # Female — anime
+    {"id": 21, "name": "Mikasa Ackerman",   "anime": "Attack on Titan",   "power": "Thunder Spears",
+     "emoji": "🎗️", "dmg": 15, "luck": 9,  "catch": 7,  "exp": 12,
+     "desc": "Relentless devotion — piercing strikes and sharp focus."},
+    {"id": 22, "name": "Erza Scarlet",      "anime": "Fairy Tail",        "power": "Requip: Empress",
+     "emoji": "🌹", "dmg": 16, "luck": 8,  "catch": 8,  "exp": 13,
+     "desc": "Queen of Fairies — armor-shifting assaults."},
+    {"id": 23, "name": "Hinata Hyuga",      "anime": "Naruto",            "power": "Twin Lion Fists",
+     "emoji": "💜", "dmg": 12, "luck": 13, "catch": 12, "exp": 13,
+     "desc": "Gentle Fist — chakra points and gentle luck."},
+    {"id": 24, "name": "Rias Gremory",      "anime": "High School DxD",   "power": "Power of Destruction",
+     "emoji": "❤️", "dmg": 18, "luck": 10, "catch": 8,  "exp": 13,
+     "desc": "Crimson Ruin — annihilating raw power."},
+    {"id": 25, "name": "Esdeath",           "anime": "Akame ga Kill!",    "power": "Ice Time",
+     "emoji": "❄️", "dmg": 19, "luck": 6,  "catch": 6,  "exp": 11,
+     "desc": "Frozen battlefield — freezes foes solid."},
+    {"id": 26, "name": "Makima",            "anime": "Chainsaw Man",      "power": "Control Devil",
+     "emoji": "🔗", "dmg": 17, "luck": 12, "catch": 11, "exp": 14,
+     "desc": "Chains of control — bends outcomes to her will."},
+    {"id": 27, "name": "Zero Two",          "anime": "Darling in the Franxx","power": "Strelizia",
+     "emoji": "🌸", "dmg": 16, "luck": 11, "catch": 9,  "exp": 14,
+     "desc": "Red Strelizia — passionate, explosive strikes."},
+    {"id": 28, "name": "Boa Hancock",       "anime": "One Piece",         "power": "Mero Mero",
+     "emoji": "💘", "dmg": 14, "luck": 15, "catch": 14, "exp": 13,
+     "desc": "Pirate Empress — charms foes into submission."},
+    # Female — donghua
+    {"id": 29, "name": "Queen Medusa",      "anime": "Battle Through the Heavens","power": "Seven-Colored Serpent",
+     "emoji": "🐍", "dmg": 20, "luck": 11, "catch": 9,  "exp": 15,
+     "desc": "Snake Tribe Queen — venomous, overwhelming presence."},
+    {"id": 30, "name": "Xiao Xun'er",       "anime": "Battle Through the Heavens","power": "Golden Ancient Clan",
+     "emoji": "🏵️", "dmg": 16, "luck": 14, "catch": 12, "exp": 15,
+     "desc": "Golden bloodline — radiant sacred power."},
+    {"id": 31, "name": "Xiao Wu",           "anime": "Soul Land",         "power": "Rabbit Spirit",
+     "emoji": "🐰", "dmg": 14, "luck": 14, "catch": 13, "exp": 14,
+     "desc": "Soft yet lethal — agile strikes and charm."},
+    {"id": 32, "name": "Zhu Zhuqing",       "anime": "Soul Land",         "power": "Nether Civet",
+     "emoji": "🌑", "dmg": 17, "luck": 10, "catch": 9,  "exp": 13,
+     "desc": "Shadow assassin — silent, deadly speed."},
+    {"id": 33, "name": "Ning Rongrong",     "anime": "Soul Land",         "power": "Seven Treasure Glazed",
+     "emoji": "💠", "dmg": 10, "luck": 16, "catch": 13, "exp": 16,
+     "desc": "Support genius — amplifies every ally."},
+    {"id": 34, "name": "Bibi Dong",         "anime": "Soul Land",         "power": "Spirit Hall Empress",
+     "emoji": "👑", "dmg": 20, "luck": 9,  "catch": 8,  "exp": 14,
+     "desc": "Supreme Pontiff — crushing authority."},
+    {"id": 35, "name": "Huo Wu",            "anime": "Soul Land",         "power": "Blazing Fire",
+     "emoji": "🔥", "dmg": 18, "luck": 8,  "catch": 7,  "exp": 12,
+     "desc": "Flame princess — burning relentless offense."},
+    # Male — anime
+    {"id": 36, "name": "Sasuke Uchiha",     "anime": "Naruto",            "power": "Amenotejikara",
+     "emoji": "⚡", "dmg": 19, "luck": 9,  "catch": 8,  "exp": 13,
+     "desc": "Rinnegan lightning — spatial blade strikes."},
+    {"id": 37, "name": "Vegeta",            "anime": "Dragon Ball",       "power": "Ultra Ego",
+     "emoji": "👑", "dmg": 20, "luck": 6,  "catch": 6,  "exp": 12,
+     "desc": "Saiyan pride — takes damage, returns more."},
+    {"id": 38, "name": "Yami Sukehiro",     "anime": "Black Clover",      "power": "Dark Cloaked Dimension Slash",
+     "emoji": "🗡️", "dmg": 19, "luck": 8,  "catch": 7,  "exp": 12,
+     "desc": "Dark Magic captain — cuts through dimensions."},
+    {"id": 39, "name": "Ryomen Sukuna",     "anime": "Jujutsu Kaisen",    "power": "King of Curses",
+     "emoji": "👹", "dmg": 22, "luck": 7,  "catch": 6,  "exp": 13,
+     "desc": "Cursed king — overwhelming, merciless power."},
+    {"id": 40, "name": "Ainz Ooal Gown",    "anime": "Overlord",          "power": "The Goal of All Life Is Death",
+     "emoji": "💀", "dmg": 20, "luck": 10, "catch": 9,  "exp": 14,
+     "desc": "Undead overlord — instant-death sorcery."},
+    {"id": 41, "name": "Meliodas",          "anime": "Seven Deadly Sins","power": "Assault Mode",
+     "emoji": "🐉", "dmg": 21, "luck": 8,  "catch": 7,  "exp": 13,
+     "desc": "Dragon's Sin of Wrath — full counter."},
+    {"id": 42, "name": "Roronoa Zoro",      "anime": "One Piece",         "power": "King of Hell",
+     "emoji": "⚔️", "dmg": 20, "luck": 9,  "catch": 7,  "exp": 13,
+     "desc": "Three-sword style — cutting aura."},
+    # Male — donghua
+    {"id": 43, "name": "Xiao Yan",          "anime": "Battle Through the Heavens","power": "Flame Emperor",
+     "emoji": "🔥", "dmg": 21, "luck": 10, "catch": 8,  "exp": 14,
+     "desc": "Dou Emperor — Heaven Flames and alchemy."},
+    {"id": 44, "name": "Yao Lao",           "anime": "Battle Through the Heavens","power": "Medicine Sovereign",
+     "emoji": "🧙", "dmg": 17, "luck": 15, "catch": 12, "exp": 16,
+     "desc": "Mysterious elder — legendary guidance and luck."},
+    {"id": 45, "name": "Tang San",          "anime": "Soul Land",         "power": "Sea God",
+     "emoji": "🌊", "dmg": 20, "luck": 11, "catch": 10, "exp": 15,
+     "desc": "Sea God heir — Twin Spirits unleashed."},
+    {"id": 46, "name": "Shi Hao",           "anime": "Perfect World",     "power": "Immortal Emperor",
+     "emoji": "🌌", "dmg": 22, "luck": 9,  "catch": 8,  "exp": 15,
+     "desc": "Supreme prodigy — heaven-defying power."},
+    {"id": 47, "name": "Pang Bo",           "anime": "Perfect World",     "power": "Barbarian Body",
+     "emoji": "🪓", "dmg": 21, "luck": 7,  "catch": 6,  "exp": 12,
+     "desc": "Unyielding brute — raw, unstoppable force."},
+    {"id": 48, "name": "Wang Lin",          "anime": "Xian Ni",           "power": "Dao of Slaughter",
+     "emoji": "🌫️", "dmg": 21, "luck": 12, "catch": 9,  "exp": 15,
+     "desc": "Cultivator of slaughter — cold, precise will."},
+    {"id": 49, "name": "Ye Fan",            "anime": "Shrouding the Heavens","power": "Ancient Holy Body",
+     "emoji": "☀️", "dmg": 22, "luck": 10, "catch": 8,  "exp": 15,
+     "desc": "Holy Body — divine physique and overwhelming might."},
+    {"id": 50, "name": "Dai Mubai",         "anime": "Soul Land",         "power": "Evil Eye White Tiger",
+     "emoji": "🐯", "dmg": 19, "luck": 8,  "catch": 7,  "exp": 12,
+     "desc": "White Tiger spirit — ferocious burst damage."},
 ]
 GUARDIAN_BY_ID = {g["id"]: g for g in GUARDIANS}
 GUARDIAN_MAX_LEVEL = 50
@@ -22418,7 +22513,7 @@ def level_up_specific_guardian(user_id: int, gid: int, levels: int = 1) -> tuple
     """Level a chosen owned guardian using Guardian Tokens. Returns (ok, message)."""
     _guardian_db_init()
     if gid not in GUARDIAN_BY_ID:
-        return False, "Guardian ID must be 1–10."
+        return False, f"Guardian ID must be 1–{len(GUARDIANS)}."
     conn = get_db("ZNX.db")
     grow = conn.execute(
         "SELECT level FROM user_guardians WHERE user_id=? AND guardian_id=?",
@@ -22549,7 +22644,7 @@ async def guardian_reward_hook(context, user_id: int, source: str) -> None:
 
 # ── /guardians ────────────────────────────────────────────────────────────────
 async def cmd_guardians(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """List all 10 guardians — owned status + equipped one."""
+    """List all guardians — owned status + equipped one."""
     _guardian_db_init()
     user = update.effective_user
     conn = get_db("ZNX.db")
@@ -22584,7 +22679,7 @@ async def cmd_guardian(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         gid = eq[0] if eq else None
     if gid is None or gid not in GUARDIAN_BY_ID:
         await update.message.reply_text(
-            "⚠️ No guardian selected. Usage: <code>/guardian</code> (equipped) or <code>/guardian 1..10</code>",
+            f"⚠️ No guardian selected. Usage: <code>/guardian</code> (equipped) or <code>/guardian 1..{len(GUARDIANS)}</code>",
             parse_mode="HTML")
         return
     g = GUARDIAN_BY_ID[gid]
@@ -22644,11 +22739,11 @@ async def cmd_equip_guardian(update: Update, context: ContextTypes.DEFAULT_TYPE)
     user = update.effective_user
     args = context.args or []
     if not args or not args[0].isdigit():
-        await update.message.reply_text("Usage: <code>/equipguardian &lt;1-10&gt;</code> — see /guardians", parse_mode="HTML")
+        await update.message.reply_text(f"Usage: <code>/equipguardian &lt;1-{len(GUARDIANS)}&gt;</code> — see /guardians", parse_mode="HTML")
         return
     gid = int(args[0])
     if gid not in GUARDIAN_BY_ID:
-        await update.message.reply_text("❌ Guardian ID must be 1–10.")
+        await update.message.reply_text(f"❌ Guardian ID must be 1–{len(GUARDIANS)}.")
         return
     conn = get_db("ZNX.db")
     owned = conn.execute(
@@ -24909,8 +25004,8 @@ async def cmd_guardian_help(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         "boosts damage, luck, catch rate & EXP everywhere (hunt, safari, duels, chapters).\n\n"
         "<b>Commands:</b>\n"
         "• /guardians — list all guardians &amp; lock status\n"
-        "• /guardian [1-10] — detailed stats of a guardian\n"
-        "• /equipguardian &lt;1-10&gt; — equip an owned guardian\n"
+        "• /guardian [1-50] — detailed stats of a guardian\n"
+        "• /equipguardian &lt;1-50&gt; — equip an owned guardian\n"
         "• /chapters — open the chapter list &amp; battle stages\n"
         "• /gym — challenge gyms (3 stages each)\n"
         "• /guardianhelp — this message\n\n"
