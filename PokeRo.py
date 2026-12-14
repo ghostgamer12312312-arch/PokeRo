@@ -196,6 +196,14 @@ class _PooledConnectionProxy:
     def __getattr__(self, name):
         return getattr(self._conn, name)
 
+    def __setattr__(self, name, value):
+        # Let callers set real connection attributes (e.g. row_factory)
+        # on the shared connection, exactly as if they held it directly.
+        setattr(self._conn, name, value)
+
+    def __delattr__(self, name):
+        delattr(self._conn, name)
+
     def __enter__(self):
         return self._conn.__enter__()
 
@@ -17703,8 +17711,15 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         for name in described:
             cmd_lines.append(f"• <code>/{name}</code> — {_desc[name]}")
         if others:
-            cmd_lines.append("\n<i>Other commands:</i> " +
-                             " · ".join(f"<code>/{n}</code>" for n in others))
+            cmd_lines.append("\n🧩 <b><u>MORE COMMANDS</u></b>")
+            _row = []
+            for _n in others:
+                _row.append(f"/{_n}")
+                if len(_row) == 5:
+                    cmd_lines.append("   " + "  ·  ".join(f"<code>{_x}</code>" for _x in _row))
+                    _row = []
+            if _row:
+                cmd_lines.append("   " + "  ·  ".join(f"<code>{_x}</code>" for _x in _row))
         chunks, current = [], ""
         for line in cmd_lines:
             if len(current) + len(line) + 1 > 3500:
@@ -25106,7 +25121,7 @@ def _tour_rules_keyboard(tid: int) -> InlineKeyboardMarkup:
         ("✅ " if dup_variant == 1 else "⬜ ") + "Allow Duplicate Variants",
         callback_data="ap_tp_rule_set:dupvariant:0")])
     rows.append([InlineKeyboardButton("🗑 Clear All Team Rules", callback_data="ap_tp_rules_clear")])
-    rows.append([_ap_back_btn("ap_tourney")])
+    rows.append(_ap_back_btn("ap_tourney"))
     return InlineKeyboardMarkup(rows)
 
 
@@ -45882,13 +45897,32 @@ async def eg_clan_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     action = parts[1]
     _eg_init()
 
+    async def _edit(text, parse_mode=None, reply_markup=None, **kw):
+        try:
+            await _edit(text, parse_mode=parse_mode,
+                                      reply_markup=reply_markup, **kw)
+            return
+        except Exception:
+            pass
+        try:
+            await q.edit_message_caption(caption=text, parse_mode=parse_mode,
+                                         reply_markup=reply_markup, **kw)
+            return
+        except Exception:
+            pass
+        try:
+            await q.message.reply_text(text, parse_mode=parse_mode,
+                                       reply_markup=reply_markup, **kw)
+        except Exception:
+            pass
+
     if action == "rank":
         await q.answer()
         conn = _eg_db()
         rows = conn.execute("SELECT name,tag,level,xp FROM eg_clans ORDER BY level DESC, xp DESC LIMIT 10").fetchall()
         text = "🏆 <b>CLAN LEADERBOARD</b>\n\n" + "\n".join(
             f"{i}. [{tag}] {name} — Lv{lvl}" for i, (name, tag, lvl, xp) in enumerate(rows, 1)) if rows else "No clans yet."
-        await q.edit_message_text(text, parse_mode="HTML",
+        await _edit(text, parse_mode="HTML",
                                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data=f"egclan:view:{q.from_user.id}")]]))
         return
 
@@ -45902,7 +45936,7 @@ async def eg_clan_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         kb = [[InlineKeyboardButton(f"[{tag}] {name} · Lv{lvl}", callback_data=f"egclan:join:{cid}")]
               for cid, name, tag, lvl in rows]
         kb.append([InlineKeyboardButton("⬅️ Back", callback_data=f"egclan:view:{q.from_user.id}")])
-        await q.edit_message_text("🔎 <b>CLAN BROWSER</b>\n\nTap a clan to join by name — no ID needed.",
+        await _edit("🔎 <b>CLAN BROWSER</b>\n\nTap a clan to join by name — no ID needed.",
                                   parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
         return
 
@@ -45912,7 +45946,7 @@ async def eg_clan_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         await q.answer(msg.replace("<b>", "").replace("</b>", ""), show_alert=True)
         if ok:
             try:
-                await q.edit_message_text(_eg_clan_text(q.from_user.id),
+                await _edit(_eg_clan_text(q.from_user.id),
                                           reply_markup=_eg_clan_keyboard(q.from_user.id), parse_mode="HTML")
             except Exception:
                 pass
@@ -45925,14 +45959,14 @@ async def eg_clan_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not row:
         await q.answer("You are not in a clan.", show_alert=True)
         try:
-            await q.edit_message_text(_eg_clan_text(uid), reply_markup=_eg_clan_keyboard(uid), parse_mode="HTML")
+            await _edit(_eg_clan_text(uid), reply_markup=_eg_clan_keyboard(uid), parse_mode="HTML")
         except Exception:
             pass
         return
 
     if action == "view":
         await q.answer()
-        await q.edit_message_text(_eg_clan_text(uid), reply_markup=_eg_clan_keyboard(uid), parse_mode="HTML")
+        await _edit(_eg_clan_text(uid), reply_markup=_eg_clan_keyboard(uid), parse_mode="HTML")
         return
     if action == "members":
         conn = _eg_db()
@@ -45943,7 +45977,7 @@ async def eg_clan_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             lines.append(f"• {nm} — {role}")
         lines.append(f"\n📨 Invite more trainers from the clan menu.")
         await q.answer()
-        await q.edit_message_text("\n".join(lines), parse_mode="HTML",
+        await _edit("\n".join(lines), parse_mode="HTML",
                                   reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data=f"egclan:view:{uid}")]]))
         return
     if action == "invite":
@@ -45955,7 +45989,7 @@ async def eg_clan_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 f"Share this invite with a friend:\n<code>{deep}</code>\n\n"
                 f"Or tell them to use <code>/clanjoin {row[1]}</code>.")
         await q.answer()
-        await q.edit_message_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup([
+        await _edit(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("📤 Share Invite", url=share)],
             [InlineKeyboardButton("⬅️ Back", callback_data=f"egclan:view:{uid}")],
         ]))
@@ -45968,7 +46002,7 @@ async def eg_clan_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         ])
         warn = ("⚠️ You are the clan leader. Leaving will <b>delete the clan</b> and remove every member."
                 if row[7] == "leader" else "Are you sure you want to leave the clan?")
-        await q.edit_message_text(f"🚪 <b>LEAVE CLAN</b>\n\n{warn}", parse_mode="HTML", reply_markup=kb)
+        await _edit(f"🚪 <b>LEAVE CLAN</b>\n\n{warn}", parse_mode="HTML", reply_markup=kb)
         return
     if action == "leavedo":
         conn = _eg_db()
@@ -45978,7 +46012,7 @@ async def eg_clan_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             conn.execute("DELETE FROM eg_clans WHERE id=?", (row[0],))
         conn.commit()
         await q.answer("You left the clan.", show_alert=True)
-        await q.edit_message_text(_eg_clan_text(uid), reply_markup=_eg_clan_keyboard(uid), parse_mode="HTML")
+        await _edit(_eg_clan_text(uid), reply_markup=_eg_clan_keyboard(uid), parse_mode="HTML")
         return
     if action == "upgrade":
         if not _eg_ct_is_officer(row):
@@ -45994,7 +46028,7 @@ async def eg_clan_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             [InlineKeyboardButton("⬆️ Upgrade now", callback_data=f"egclan:upgdo:{uid}")],
             [InlineKeyboardButton("⬅️ Back", callback_data=f"egclan:view:{uid}")],
         ])
-        await q.edit_message_text(
+        await _edit(
             f"⬆️ <b>CLAN UPGRADE</b>\n\nCurrent level: <b>{level}</b>\n"
             f"Upgrade cost: <b>{cost:,}</b> 💶\nTreasury: <b>{vault:,}</b> 💶\n\n"
             + ("✅ The treasury has enough to upgrade." if vault >= cost else "❌ Treasury needs more RoRupees."),
@@ -46013,18 +46047,18 @@ async def eg_clan_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         conn.execute("UPDATE eg_clans SET level=level+1, vault=vault-? WHERE id=?", (cost, row[0]))
         conn.commit()
         await q.answer(f"Clan upgraded to level {level+1}!", show_alert=True)
-        await q.edit_message_text(_eg_clan_text(uid), reply_markup=_eg_clan_keyboard(uid), parse_mode="HTML")
+        await _edit(_eg_clan_text(uid), reply_markup=_eg_clan_keyboard(uid), parse_mode="HTML")
         return
     if action == "treasury":
         await q.answer()
-        await q.edit_message_text(_eg_ct_text(uid), parse_mode="HTML", reply_markup=_eg_ct_keyboard(uid))
+        await _edit(_eg_ct_text(uid), parse_mode="HTML", reply_markup=_eg_ct_keyboard(uid))
         return
     if action == "tdepcash":
         amt = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 10000
         ok, msg = _eg_cash_deposit(row[0], uid, amt)
         await q.answer(msg, show_alert=not ok)
         if ok:
-            await q.edit_message_text(_eg_ct_text(uid), parse_mode="HTML", reply_markup=_eg_ct_keyboard(uid))
+            await _edit(_eg_ct_text(uid), parse_mode="HTML", reply_markup=_eg_ct_keyboard(uid))
         return
     if action == "twdmenu":
         if _eg_cash_withdrawable(row[0], uid) <= 0:
@@ -46032,7 +46066,7 @@ async def eg_clan_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                            show_alert=True)
             return
         await q.answer()
-        await q.edit_message_text(
+        await _edit(
             "🏧 <b>WITHDRAW FROM CLAN BANK</b>\n\n"
             f"Your allowance left: <b>{_eg_cash_withdrawable(row[0], uid):,}</b> RoRupees.\n"
             "Only what the leader/co-leader allowed can be withdrawn.",
@@ -46042,14 +46076,14 @@ async def eg_clan_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         amt = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
         took, msg = _eg_cash_withdraw(row[0], uid, amt)
         await q.answer(msg, show_alert=(took <= 0))
-        await q.edit_message_text(_eg_ct_text(uid), parse_mode="HTML", reply_markup=_eg_ct_keyboard(uid))
+        await _edit(_eg_ct_text(uid), parse_mode="HTML", reply_markup=_eg_ct_keyboard(uid))
         return
     if action == "twdlimm":
         if not _eg_ct_is_officer(row):
             await q.answer("Only the leader/co-leader can set withdraw limits.", show_alert=True)
             return
         await q.answer()
-        await q.edit_message_text(
+        await _edit(
             "⚙️ <b>SET WITHDRAW LIMITS</b>\n\nPick a member, then their lifetime cash-withdraw allowance. Default is 0.",
             parse_mode="HTML", reply_markup=_eg_cash_members_keyboard(uid, row[0]))
         return
@@ -46065,7 +46099,7 @@ async def eg_clan_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             return
         nm = (get_user(mid) or {}).get("trainer_name") or str(mid)
         await q.answer()
-        await q.edit_message_text(
+        await _edit(
             f"⚙️ <b>WITHDRAW LIMIT FOR {nm}</b>\n\nChoose the total RoRupees they may ever withdraw. Default 0.",
             parse_mode="HTML", reply_markup=_eg_cash_limit_choices_keyboard(uid, mid))
         return
@@ -46078,7 +46112,7 @@ async def eg_clan_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         _eg_cash_set_limit(row[0], mid, n)
         nm = (get_user(mid) or {}).get("trainer_name") or str(mid)
         await q.answer(f"Withdraw limit for {nm} set to {n:,}.", show_alert=True)
-        await q.edit_message_text(_eg_ct_text(uid), parse_mode="HTML", reply_markup=_eg_ct_keyboard(uid))
+        await _edit(_eg_ct_text(uid), parse_mode="HTML", reply_markup=_eg_ct_keyboard(uid))
         return
     if action == "tdepmenu":
         if not _eg_ct_is_officer(row):
@@ -46090,7 +46124,7 @@ async def eg_clan_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 "TMs and Mega Stones are taken from your owned inventory.")
         if row[7] == "leader":
             text += "\n\n💠 Glacier Crystals can be added from the treasury buttons."
-        await q.edit_message_text(text, parse_mode="HTML",
+        await _edit(text, parse_mode="HTML",
                                   reply_markup=_eg_ct_deposit_keyboard(uid, row[0]))
         return
     if action == "tdepitem":
@@ -46100,14 +46134,14 @@ async def eg_clan_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         item = parts[3] if len(parts) > 3 else ""
         ok, msg = await _eg_ct_deposit_item(uid, row, item)
         await q.answer(msg.replace("<b>", "").replace("</b>", ""), show_alert=not ok)
-        await q.edit_message_text(_eg_ct_text(uid), parse_mode="HTML", reply_markup=_eg_ct_keyboard(uid))
+        await _edit(_eg_ct_text(uid), parse_mode="HTML", reply_markup=_eg_ct_keyboard(uid))
         return
     if action == "tclaim":
         if not any(_eg_ct_allowance_qty(row[0], uid, i) > 0 for i in _CLAN_TREASURY_ORDER):
             await q.answer("No claim allowance assigned to you yet.", show_alert=True)
             return
         await q.answer()
-        await q.edit_message_text(
+        await _edit(
             "🎁 <b>CLAIM FROM TREASURY</b>\n\nTap an item you have been allowed to take.",
             parse_mode="HTML", reply_markup=_eg_ct_claim_keyboard(uid, row[0]))
         return
@@ -46115,14 +46149,14 @@ async def eg_clan_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         item = parts[3] if len(parts) > 3 else ""
         ok, msg = _eg_ct_claim(uid, row, item)
         await q.answer(msg.replace("<b>", "").replace("</b>", ""), show_alert=not ok)
-        await q.edit_message_text(_eg_ct_text(uid), parse_mode="HTML", reply_markup=_eg_ct_keyboard(uid))
+        await _edit(_eg_ct_text(uid), parse_mode="HTML", reply_markup=_eg_ct_keyboard(uid))
         return
     if action == "tallowm":
         if not _eg_ct_is_officer(row):
             await q.answer("Only the leader/co-leader can set claim limits.", show_alert=True)
             return
         await q.answer()
-        await q.edit_message_text(
+        await _edit(
             "⚙️ <b>SET CLAIM LIMITS</b>\n\nChoose a clan member, then choose each item's lifetime claim limit.",
             parse_mode="HTML", reply_markup=_eg_ct_members_keyboard(uid, row[0]))
         return
@@ -46138,7 +46172,7 @@ async def eg_clan_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             return
         nm = (get_user(mid) or {}).get("trainer_name") or str(mid)
         await q.answer()
-        await q.edit_message_text(
+        await _edit(
             f"⚙️ <b>LIMITS FOR {nm}</b>\n\nTap an item to choose a lifetime claim limit.",
             parse_mode="HTML", reply_markup=_eg_ct_limits_keyboard(uid, mid, row[0]))
         return
@@ -46153,7 +46187,7 @@ async def eg_clan_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             return
         nm = (get_user(mid) or {}).get("trainer_name") or str(mid)
         await q.answer()
-        await q.edit_message_text(
+        await _edit(
             f"⚙️ <b>{_eg_ct_label(item)} for {nm}</b>\n\nChoose the total number they may ever claim.",
             parse_mode="HTML", reply_markup=_eg_ct_limit_choices_keyboard(uid, mid, item, row[0]))
         return
@@ -46166,14 +46200,14 @@ async def eg_clan_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         n = int(parts[5]) if len(parts) > 5 and parts[5].isdigit() else 0
         _eg_ct_set_allowance(row[0], mid, item, n)
         await q.answer(f"Limit set to {n} for {_eg_ct_label(item)}.", show_alert=True)
-        await q.edit_message_text(_eg_ct_text(uid), parse_mode="HTML", reply_markup=_eg_ct_keyboard(uid))
+        await _edit(_eg_ct_text(uid), parse_mode="HTML", reply_markup=_eg_ct_keyboard(uid))
         return
     if action == "shop":
         if int(row[4]) < 5:
             await q.answer("Clan Shop unlocks at clan level 5.", show_alert=True)
             return
         await q.answer()
-        await q.edit_message_text("🏪 <b>CLAN SHOP</b> — level 5 perk\nAll items use your personal RoRupees.",
+        await _edit("🏪 <b>CLAN SHOP</b> — level 5 perk\nAll items use your personal RoRupees.",
                                   parse_mode="HTML", reply_markup=_eg_clan_shop_keyboard(uid))
         return
     if action == "buy":
@@ -46199,7 +46233,7 @@ async def eg_clan_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         elif item == "shinyspray":
             increment_user(uid, shinyspray=1)
         await q.answer(f"Bought {label} for {price:,} RoRupees!", show_alert=True)
-        await q.edit_message_text("🏪 <b>CLAN SHOP</b> — level 5 perk\nAll items use your personal RoRupees.",
+        await _edit("🏪 <b>CLAN SHOP</b> — level 5 perk\nAll items use your personal RoRupees.",
                                   parse_mode="HTML", reply_markup=_eg_clan_shop_keyboard(uid))
         return
     await q.answer()
