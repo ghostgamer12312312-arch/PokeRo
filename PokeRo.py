@@ -22416,12 +22416,28 @@ def _guardian_stage_count(chapter: int) -> int:
     """Every chapter has exactly 10 stages (stage 10 = BOSS)."""
     return 10
 
+_GUARDIAN_CHAPTER_GAPS = (5, 6, 7)
+
+
+def _guardian_chapter_for_id(gid: int) -> int:
+    """Chapter whose final stage unlocks guardian *gid*.
+
+    Guardians are spaced 5–7 chapters apart (5, 6, 7, 5, 6, 7 …) starting at
+    Chapter 5.
+    """
+    ch = 5
+    for i in range(1, int(gid)):
+        ch += _GUARDIAN_CHAPTER_GAPS[(i - 1) % len(_GUARDIAN_CHAPTER_GAPS)]
+    return ch
+
+
 def _guardian_for_chapter(chapter: int) -> int | None:
     """Guardian id granted on clearing this chapter's final stage, if any."""
-    if chapter < 5 or (chapter - 5) % 2 != 0:
-        return None
-    gid = (chapter - 5) // 2 + 1
-    return gid if gid <= len(GUARDIANS) else None
+    chapter = int(chapter)
+    for g in GUARDIANS:
+        if _guardian_chapter_for_id(g["id"]) == chapter:
+            return g["id"]
+    return None
 
 def _guardian_exp_needed(level: int) -> int:
     return 40 + level * 25
@@ -22660,7 +22676,7 @@ async def cmd_guardians(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             need = _guardian_exp_needed(lv)
             lines.append(f"{mark} {g['emoji']} <b>{g['name']}</b> — Lv{lv} ({xp}/{need}) <i>{g['power']}</i>")
         else:
-            ch = 5 + (g["id"] - 1) * 2
+            ch = _guardian_chapter_for_id(g["id"])
             lines.append(f"🔒 {g['emoji']} <b>{g['name']}</b> — clear <b>Chapter {ch}</b> final stage")
     lines.append("\n<i>Use /guardian &lt;id&gt; for image &amp; stats · /equipguardian &lt;no&gt; · /chapters to progress</i>")
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
@@ -22688,7 +22704,7 @@ async def cmd_guardian(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "FROM user_guardians WHERE user_id=? AND guardian_id=?",
         (user.id, gid)).fetchone()
     if not row:
-        ch = 5 + (gid - 1) * 2
+        ch = _guardian_chapter_for_id(gid)
         await update.message.reply_text(
             f"🔒 {g['emoji']} <b>{g['name']}</b> ({g['anime']})\n"
             f"Power: <b>{g['power']}</b>\n{g['desc']}\n\n"
