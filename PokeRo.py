@@ -22504,6 +22504,34 @@ GUARDIANS: list[dict] = [
      "emoji": "🐯", "dmg": 19, "luck": 8,  "catch": 7,  "exp": 12,
      "desc": "White Tiger spirit — ferocious burst damage."},
 ]
+# ── Canon-power ordering & scaling ───────────────────────────────────────────
+# The roster is displayed weakest → strongest, so the godlike characters
+# (Son Goku, Vegeta) sit at the very end where nobody can match them. IDs are
+# intentionally left unchanged so existing players keep their guardians.
+_GUARDIAN_CANON_ORDER = [
+    "Anya Forger", "Ning Rongrong", "Huo Wu", "Dai Mubai", "Zhu Zhuqing",
+    "Xiao Wu", "Boa Hancock", "Hinata Hyuga", "Mikasa Ackerman", "Zero Two",
+    "Erza Scarlet", "Rias Gremory", "Esdeath", "Makima", "Queen Medusa",
+    "Xiao Xun'er", "Bibi Dong", "Yami Sukehiro", "Roronoa Zoro", "Meliodas",
+    "Sasuke Uchiha", "Levi Ackerman", "Killua Zoldyck", "Gon Freecss",
+    "Tanjiro Kamado", "Yuji Itadori", "Yusuke Urameshi", "Ichigo Kurosaki",
+    "Edward Elric", "Jotaro Kujo", "Naruto Uzumaki", "Monkey D. Luffy",
+    "Kazuto Kirigaya", "Shigeo Kageyama", "Light Yagami", "Eren Yeager",
+    "Ainz Ooal Gown", "Tang San", "Yao Lao", "Wang Lin", "Pang Bo",
+    "Shi Hao", "Ye Fan", "Xiao Yan", "Rimuru Tempest", "Ryomen Sukuna",
+    "Satoru Gojo", "Saitama", "Vegeta", "Son Goku",
+]
+_canon_idx = {_n: _i for _i, _n in enumerate(_GUARDIAN_CANON_ORDER)}
+_guardian_span = max(1, len(_GUARDIAN_CANON_ORDER) - 1)
+for _g in GUARDIANS:
+    _r = _canon_idx.get(_g["name"])
+    if _r is None:
+        continue
+    _t = _r / _guardian_span               # 0.0 (weakest) → 1.0 (strongest)
+    _mult = 0.85 + 0.5 * _t                # gentle 0.85× → 1.35× scaling
+    for _k in ("dmg", "luck", "catch", "exp"):
+        _g[_k] = max(1, round(_g[_k] * _mult))
+GUARDIANS.sort(key=lambda g: _canon_idx.get(g["name"], len(GUARDIANS)))
 GUARDIAN_BY_ID = {g["id"]: g for g in GUARDIANS}
 GUARDIAN_MAX_LEVEL = 50
 
