@@ -14677,8 +14677,8 @@ async def promote(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Head admin command to add a new admin."""
     user = update.effective_user
     # Only the Head Admin ID is permitted to use this command
-    if user.id not in OWNER_IDS and user.id not in HEAD_ADMIN_IDS:
-        await update.message.reply_text("Unauthorized. Only the Head Admin can use this command.")
+    if user.id not in OWNER_IDS:
+        await update.message.reply_text("Unauthorized. Only the bot owner can use this command.")
         return
 
     if not update.message.reply_to_message:
@@ -14710,8 +14710,8 @@ async def promote(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def demote(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Head admin command to remove an admin."""
     user = update.effective_user
-    if user.id not in OWNER_IDS and user.id not in HEAD_ADMIN_IDS:
-        await update.message.reply_text("Unauthorized. Only the Head Admin can use this command.")
+    if user.id not in OWNER_IDS:
+        await update.message.reply_text("Unauthorized. Only the bot owner can use this command.")
         return
 
     if not update.message.reply_to_message:
@@ -14747,8 +14747,8 @@ async def demote(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def rmadmins(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Head admin command to remove all promoted admins."""
     user = update.effective_user
-    if user.id not in OWNER_IDS and user.id not in HEAD_ADMIN_IDS:
-        await update.message.reply_text("Unauthorized. Only the Head Admin can use this command.")
+    if user.id not in OWNER_IDS:
+        await update.message.reply_text("Unauthorized. Only the bot owner can use this command.")
         return
 
     _keep = list(dict.fromkeys(list(OWNER_IDS) + list(HEAD_ADMIN_IDS)))
@@ -15432,7 +15432,10 @@ BALL_DISPLAY = {
     "master": "Master Ball"
 }
 
-HEAD_ADMIN_IDS = _env_ids("HEAD_ADMIN_IDS", "HEAD_ADMIN_ID", default=tuple(ADMIN_IDS))
+# Head admins are the bot owners unless explicitly configured. IMPORTANT:
+# never default this to ADMIN_IDS, otherwise every promoted admin could
+# promote/demote/wipe admins (privilege-escalation hole).
+HEAD_ADMIN_IDS = _env_ids("HEAD_ADMIN_IDS", "HEAD_ADMIN_ID", default=tuple(OWNER_IDS))
 
 
 def _parse_ban_duration(text: str) -> int | None:
@@ -17567,6 +17570,82 @@ BOT_COMMANDS = [
         BotCommand("mines", "💣 Mines gambling — RR or Crystals"),
         BotCommand("ancient", "⚡ Ancient Pokémon codex"),
         BotCommand("queue", "🎯 View the hunt queue"),
+        # ── Admin-only commands ──────────────────────────────────────────
+        BotCommand("adminhelp", "🛡️ Admin handbook — every admin command"),
+        BotCommand("admin", "🛡️ Open the Admin Panel"),
+        BotCommand("add_admin", "🛡️ Owner: promote an admin (reply to user)"),
+        BotCommand("remove_admin", "🛡️ Owner: demote an admin (reply to user)"),
+        BotCommand("rmadmins", "🛡️ Owner: remove all promoted admins"),
+        BotCommand("resetlimit", "🛡️ Reset a trainer's daily limits"),
+        BotCommand("resetplayer", "🛡️ Wipe a trainer's account data"),
+        BotCommand("giveancientitem", "🛡️ Give ancient items to a user"),
+        BotCommand("givestone", "🛡️ Give rarity stones to a user"),
+        BotCommand("giveegg", "🛡️ Give eggs to a user"),
+        BotCommand("gvstone", "🛡️ Give a stone to a user"),
+        BotCommand("gvanc", "🛡️ Give an Ancient relic/tablet to a user"),
+        BotCommand("gvorb", "🛡️ Give a Dynamax/G-Max orb to a user"),
+        BotCommand("gvvip", "🛡️ Grant VIP time to a user"),
+        BotCommand("setancientimg", "🛡️ Set an Ancient form image (reply photo)"),
+        BotCommand("setgmaximg", "🛡️ Set a G-Max form image (reply photo)"),
+        BotCommand("setpokeimg", "🛡️ Set a Pokémon image (reply photo)"),
+        BotCommand("setguardianimg", "🛡️ Set a guardian/fused image (reply photo)"),
+        BotCommand("setbossimg", "🛡️ Set a boss image (reply photo)"),
+        BotCommand("setclanbossimg", "🛡️ Set a clan-boss image (reply photo)"),
+        BotCommand("listcustomimages", "🛡️ List all custom images"),
+        BotCommand("setrarityimg", "🛡️ Set a rarity theme image"),
+        BotCommand("raritythemes", "🛡️ View rarity theme settings"),
+        BotCommand("setimage", "🛡️ Set a custom command image"),
+        BotCommand("delimage", "🛡️ Delete a custom image"),
+        BotCommand("images", "🛡️ List custom command images"),
+        BotCommand("custom_poke_shadow", "🛡️ Create a custom shadow Pokémon"),
+        BotCommand("add", "🛡️ Upload a Mega Stone image"),
+        BotCommand("git_pull", "🛡️ Pull latest code / restart bot"),
+        BotCommand("high_iv_hunt", "🛡️ Toggle high-IV hunt rate"),
+        BotCommand("high_iv_safari", "🛡️ Toggle high-IV safari rate"),
+        BotCommand("roban", "🛡️ Ban a user"),
+        BotCommand("rounban", "🛡️ Unban a user"),
+        BotCommand("gencode", "🛡️ Create a redeem code"),
+        BotCommand("rmcode", "🛡️ Remove a redeem code"),
+        BotCommand("codes", "🛡️ List redeem codes"),
+        BotCommand("chapterrefresh", "🛡️ Reset chapter progress"),
+        BotCommand("gymrefresh", "🛡️ Reset gyms"),
+        BotCommand("refreshgyms", "🛡️ Alias of /gymrefresh"),
+        BotCommand("refreshchapters", "🛡️ Alias of /chapterrefresh"),
+        BotCommand("gympass", "🛡️ Grant a gym pass to a user"),
+        BotCommand("chapterpass", "🛡️ Grant a chapter pass to a user"),
+        BotCommand("unstick", "🛡️ Clear a user's stuck battle state"),
+        BotCommand("resetclanraid", "🛡️ Clear a clan's raid cooldown"),
+        BotCommand("setbounty", "🛡️ Set the bounty board"),
+        BotCommand("setvip", "🛡️ Grant/set VIP for a user"),
+        BotCommand("worldbank", "🛡️ World bank overview / controls"),
+        BotCommand("worldtreasury", "🛡️ World treasury overview"),
+        BotCommand("auctionpanel", "🛡️ Auction house control panel"),
+        BotCommand("hostauction", "🛡️ Host an auction session"),
+        BotCommand("addlot", "🛡️ Add a lot to the auction"),
+        BotCommand("removelot", "🛡️ Remove an auction lot"),
+        BotCommand("openauction", "🛡️ Open auction registration"),
+        BotCommand("startauction", "🛡️ Start the auction"),
+        BotCommand("nextlot", "🛡️ Move to the next auction lot"),
+        BotCommand("editlot", "🛡️ Edit an auction lot"),
+        BotCommand("pauseauction", "🛡️ Pause the auction"),
+        BotCommand("resumeauction", "🛡️ Resume the auction"),
+        BotCommand("extendtime", "🛡️ Extend auction time"),
+        BotCommand("cancelbid", "🛡️ Cancel a bidder's bid"),
+        BotCommand("kickbidder", "🛡️ Kick a bidder from the auction"),
+        BotCommand("endauction", "🛡️ End the auction"),
+        BotCommand("allowsubmissions", "🛡️ Toggle lot submissions"),
+        BotCommand("approvelot", "🛡️ Approve a submitted lot"),
+        BotCommand("rejectlot", "🛡️ Reject a submitted lot"),
+        BotCommand("bmrefund", "🛡️ Refund Black Market purchases"),
+        BotCommand("tourpanel", "🛡️ Tournament control panel"),
+        BotCommand("purgeancient", "🛡️ Purge Ancient data (confirm required)"),
+        BotCommand("postfeatures", "🛡️ Post a features/changelog update"),
+        BotCommand("manager", "🛡️ Rate & economy manager panel"),
+        BotCommand("broadcast", "🛡️ Broadcast a message to all users"),
+        BotCommand("maintenance", "🛡️ Toggle maintenance mode"),
+        BotCommand("setrate", "🛡️ Set a rate value"),
+        BotCommand("ratepanel", "🛡️ Rate configuration panel"),
+        BotCommand("setexpedition", "🛡️ Configure expeditions"),
     ]
 
 
@@ -17736,6 +17815,48 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 await update.message.reply_text(re.sub(r"<[^>]+>", "", chunk))
     except Exception as e:
         logger.warning(f"[HELP] dynamic command list failed: {e}")
+
+
+async def adminhelp_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin-only handbook: every admin command with a short usage line."""
+    user = update.effective_user
+    if not _ap_is_admin(user.id):
+        await update.message.reply_text("❌ Only admins can use this command.")
+        return
+    try:
+        cmds = set()
+        for group in context.application.handlers.values():
+            for handler in group:
+                if isinstance(handler, CommandHandler):
+                    cmds.update(handler.commands)
+    except Exception:
+        cmds = set(_ADMIN_ONLY_COMMANDS)
+    desc = {}
+    for c in BOT_COMMANDS:
+        desc[c.command] = c.description
+    admin_cmds = sorted((cmds & _ADMIN_ONLY_COMMANDS) | (set(_ADMIN_ONLY_COMMANDS) & set(desc)))
+    # Show registered commands first, in stable alphabetical order.
+    admin_cmds = sorted(c for c in admin_cmds if c in cmds) or sorted(_ADMIN_ONLY_COMMANDS)
+    lines = ["🛡️ <b><u>ADMIN COMMAND HANDBOOK</u></b>\n",
+             "<i>Only admins/owners can use any command below.</i>\n"]
+    for name in admin_cmds:
+        d = desc.get(name) or "Admin command."
+        lines.append(f"• <code>/{name}</code> — {d}")
+    lines.append("\n<b>Admin Panel:</b> <code>/admin</code> — buttons for users, items, "
+                 "bans, tournaments, Black Market, rates and more.")
+    chunks, cur = [], ""
+    for line in lines:
+        if len(cur) + len(line) + 1 > 3600:
+            chunks.append(cur); cur = line
+        else:
+            cur = (cur + "\n" + line) if cur else line
+    if cur:
+        chunks.append(cur)
+    for chunk in chunks:
+        try:
+            await update.message.reply_text(chunk, parse_mode="HTML")
+        except Exception:
+            await update.message.reply_text(re.sub(r"<[^>]+>", "", chunk))
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -23319,12 +23440,20 @@ async def _gauntlet_begin(query, context, user, meta: dict, queue: list) -> None
     # Display label (e.g. "Brock's Onix") — species fetch already done.
     if first.get("label"):
         wild_info["name"] = first["label"]
+    _stat_mult = float(first.get("stat_mult") or 1.0)
+    if _stat_mult > 1.0:
+        for _sk in ("attack", "sp_atk", "defense", "sp_def", "speed"):
+            wild_info[_sk] = int(wild_info[_sk] * _stat_mult)
+        wild_info["max_hp"] = int(wild_info["max_hp"] * _stat_mult)
+    if first.get("hp_override"):
+        wild_info["max_hp"] = max(1, int(first["hp_override"]))
 
     total = len(queue)
     state = {
         "owner_id": user.id,
         "wild_info": wild_info,
         "wild_hp": wild_info["max_hp"],
+        "wild_start_hp": wild_info["max_hp"],
         "wild_lvl": first["level"],
         "wild_rarity": first.get("rarity", "common"),
         "wild_shiny": False,
@@ -23491,7 +23620,7 @@ async def _gauntlet_stage_complete(query, context, state: dict, log: str) -> Non
 
     if g["kind"] == "winter_boss":
         b = _winter_boss_ensure()
-        dmg = random.randint(120_000, 220_000)
+        dmg = int(state.get("wild_start_hp") or random.randint(10_000, 30_000))
         new_hp = max(0, b["hp"] - dmg)
         _w_meta_set("boss_hp", new_hp)
         _winter_boss_damage_add(user.id, b["serial"], dmg)
@@ -27398,6 +27527,8 @@ async def _ap_execute_poke_action(update, context, admin_user, pa: str, target_i
 async def ap_message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handles text input for multi-step admin panel flows."""
     user = update.effective_user
+    if not _ap_is_admin(user.id):
+        return
     if user.id not in ADMIN_PENDING:
         return
     pending = ADMIN_PENDING.get(user.id)
@@ -41309,6 +41440,48 @@ async def captcha_answer_callback(update: Update, context: ContextTypes.DEFAULT_
     await query.answer(f"❌ Incorrect. {attempts_left} attempt(s) left.", show_alert=True)
 
 
+# ══════════════════════════════════════════════════════════════════════════
+#  ADMIN-ONLY COMMAND GUARD (defense in depth)
+# ══════════════════════════════════════════════════════════════════════════
+# Every administrative command (add/remove/give/reset/refresh/set-image/
+# panel/host/purge/etc.) is blocked here for non-admins BEFORE any handler
+# runs, so a missing in-handler check can never leak admin powers to players.
+_ADMIN_ONLY_COMMANDS = frozenset({
+    "admin", "add_admin", "remove_admin", "rmadmins", "resetlimit", "resetplayer",
+    "giveancientitem", "givestone", "giveegg", "gvstone", "gvanc", "gvorb", "gvvip",
+    "setancientimg", "setgmaximg", "setpokeimg", "setguardianimg", "setbossimg",
+    "setclanbossimg", "listcustomimages", "setrarityimg", "raritythemes",
+    "setimage", "delimage", "images", "custom_poke_shadow", "add",
+    "git_pull", "high_iv_hunt", "high_iv_safari", "roban", "rounban",
+    "gencode", "rmcode", "codes", "chapterrefresh", "gymrefresh", "refreshgyms",
+    "refreshchapters", "gympass", "chapterpass", "unstick", "resetclanraid",
+    "setbounty", "setvip", "worldbank", "worldtreasury",
+    "auctionpanel", "hostauction", "addlot", "removelot", "openauction",
+    "startauction", "nextlot", "editlot", "pauseauction", "resumeauction",
+    "extendtime", "cancelbid", "kickbidder", "endauction", "allowsubmissions",
+    "approvelot", "rejectlot", "bmrefund", "tourpanel",
+    "purgeancient", "postfeatures", "manager", "broadcast", "maintenance",
+    "setrate", "ratepanel", "setexpedition",
+})
+
+
+async def global_admin_command_guard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.effective_message
+    if not msg or not msg.text:
+        return
+    txt = msg.text.strip()
+    if not txt.startswith("/"):
+        return
+    cmd = txt[1:].split()[0].split("@")[0].lower() if len(txt) > 1 else ""
+    if cmd not in _ADMIN_ONLY_COMMANDS:
+        return
+    uid = update.effective_user.id if update.effective_user else 0
+    if _ap_is_admin(uid):
+        return
+    await msg.reply_text("❌ You are not authorized to use this admin command.")
+    raise ApplicationHandlerStop
+
+
 async def global_captcha_guard_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Group=-2 catch-all MessageHandler — runs BEFORE the centralized ban
     guard (group=-1) and therefore before every other handler in the bot.
@@ -41411,6 +41584,7 @@ def register_captcha_handlers(application: Application) -> None:
     dedicated answer-button handler. The background timeout sweep task is
     started from setup_commands() (the post_init hook), alongside the bot's
     other background tasks, since it needs a running event loop."""
+    application.add_handler(MessageHandler(filters.COMMAND, global_admin_command_guard), group=-4)
     application.add_handler(MessageHandler(filters.ALL, global_captcha_guard_message), group=-2)
     application.add_handler(CallbackQueryHandler(global_captcha_guard_callback), group=-2)
     application.add_handler(CallbackQueryHandler(captcha_answer_callback, pattern="^nvcaptcha_ans_"))
@@ -42359,23 +42533,24 @@ def _winter_boss_ensure() -> dict:
     if hp <= 0 and respawn_at > now:
         return {"name": _w_meta_get("boss_name", "Glacial Titan"),
                 "hp": 0,
-                "max": int(_w_meta_get("boss_max", str(WINTER_BOSS_HP)) or WINTER_BOSS_HP),
+                "max": int(_w_meta_get("boss_max", "20000") or 20000),
                 "expires": respawn_at, "respawn_at": respawn_at,
                 "serial": int(_w_meta_get("boss_serial", "1") or 1),
                 "defeated": True}
     if hp <= 0 or expires <= now:
         serial = int(_w_meta_get("boss_serial", "0") or 0) + 1
         name = random.choice(WINTER_BOSSES)
+        _boss_hp = random.randint(10000, 30000)
         _w_meta_set("boss_name", name)
-        _w_meta_set("boss_hp", WINTER_BOSS_HP)
-        _w_meta_set("boss_max", WINTER_BOSS_HP)
+        _w_meta_set("boss_hp", _boss_hp)
+        _w_meta_set("boss_max", _boss_hp)
         _w_meta_set("boss_expires", now + 6 * 3600)
         _w_meta_set("boss_respawn_at", 0)
         _w_meta_set("boss_serial", serial)
-        return {"name": name, "hp": WINTER_BOSS_HP, "max": WINTER_BOSS_HP,
+        return {"name": name, "hp": _boss_hp, "max": _boss_hp,
                 "expires": now + 6 * 3600, "respawn_at": 0, "serial": serial}
     return {"name": _w_meta_get("boss_name", "Glacial Titan"),
-            "hp": hp, "max": int(_w_meta_get("boss_max", str(WINTER_BOSS_HP)) or WINTER_BOSS_HP),
+            "hp": hp, "max": int(_w_meta_get("boss_max", "20000") or 20000),
             "expires": expires, "respawn_at": 0,
             "serial": int(_w_meta_get("boss_serial", "1") or 1)}
 
@@ -42420,9 +42595,7 @@ def _winter_boss_text(user_id: int) -> str:
 
 def _winter_boss_keyboard(user_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("\U0001f409 Fight Boss (Battle)", callback_data=f"wboss:battle:{user_id}:0")],
-        [InlineKeyboardButton("\u2694\ufe0f Quick Attack", callback_data=f"wboss:attack:{user_id}:0"),
-         InlineKeyboardButton("\U0001f3ab Raid Pass Attack (3x)", callback_data=f"wboss:attack:{user_id}:1")],
+        [InlineKeyboardButton("\U0001f409 Fight Boss (6-Pok\u00e9mon Team)", callback_data=f"wboss:battle:{user_id}:0")],
         [InlineKeyboardButton("\U0001f504 Refresh", callback_data=f"wboss:view:{user_id}:0"),
          InlineKeyboardButton("\U0001f3c6 Winter Rank", callback_data=f"wboss:rank:{user_id}:0")],
     ])
@@ -42517,24 +42690,26 @@ def _winter_boss_apply_hit(user_id: int, use_pass: bool, bot=None) -> tuple[bool
 
 
 async def _winter_boss_rewards(last_hitter: int, serial: int, name: str, bot=None) -> None:
+    """Winner-takes-all: the single highest-damage trainer receives the
+    entire reward bundle for this boss spawn."""
     conn = get_db("ZNX.db")
     rows = conn.execute(
         "SELECT user_id, damage FROM winter_boss_damage WHERE serial=? "
-        "ORDER BY damage DESC LIMIT 3", (serial,)).fetchall()
-    prizes = [(400, "permafrost_crate"), (200, None), (100, None)]
-    for i, (uid, dmg) in enumerate(rows):
-        cry, crate = prizes[i]
-        _winter_award_crystals(uid, cry)
-        if crate:
-            _winter_add_item(uid, crate, 1)
+        "ORDER BY damage DESC LIMIT 1", (serial,)).fetchall()
+    for uid, dmg in rows:
+        crystals = 1500
+        _winter_award_crystals(uid, crystals)
+        _winter_add_item(uid, "permafrost_crate", 2)
+        _winter_add_item(uid, "raid_pass", 3)
         try:
             _bot = bot or get_application_bot()
             await _bot.send_message(
                 chat_id=uid,
-                text=(f"\U0001f3c6 <b>{name} defeated!</b>\n\n"
-                      f"Damage rank <b>#{i+1}</b> ({dmg:,})\n"
-                      f"\U0001f4a0 +{cry:,} Glacier Crystals"
-                      + (f"\n\U0001f381 +1 {crate.replace('_',' ').title()}" if crate else "")),
+                text=(f"🏆 <b>{name} defeated!</b>\n\n"
+                      f"🥇 Top damage dealer ({dmg:,}) — you win <b>every reward</b>:\n"
+                      f"💠 +{crystals:,} Glacier Crystals\n"
+                      f"📦 +2 Permafrost Crates\n"
+                      f"🎫 +3 Raid Passes"),
                 parse_mode="HTML")
         except Exception:
             pass
@@ -42596,22 +42771,6 @@ async def winter_boss_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             wait = max(0, int(b.get("respawn_at") or b["expires"]) - int(time.time()))
             await q.answer(f"💀 Boss defeated. Respawns in {_fmt_duration(wait)}.", show_alert=True)
             return
-        now = int(time.time())
-        _wp = get_user(uid) or {}
-        _wwin = int(_wp.get("wboss_run_window") or 0)
-        _wruns = int(_wp.get("wboss_runs") or 0)
-        if _wwin <= 0 or _wwin > now or now - _wwin >= 86400:
-            _wruns = 0
-            _wwin = now
-        if _wruns >= 1:
-            await q.answer(f"⏳ Boss limit: 1 fight per day. Try again in {_fmt_duration(max(0, 86400-(now-_wwin)))}.", show_alert=True)
-            return
-        if _wboss_is_dead(uid, int(b["serial"])):
-            await q.answer(
-                "💀 Your team was defeated by this boss. You cannot fight it again "
-                "until the next spawn.", show_alert=True)
-            return
-        increment_user(uid, wboss_runs=_wruns+1, wboss_run_window=_wwin)
         species = WINTER_BOSS_SPECIES.get(b["name"], "kyurem")
         queue = [{
             "species": species, "level": 150, "label": b["name"], "is_boss": True,
@@ -42620,6 +42779,8 @@ async def winter_boss_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             "evs": {"hp": 252, "attack": 129, "defense": 0,
                     "special-attack": 129, "special-defense": 0, "speed": 0},
             "rarity": "legendary",
+            "hp_override": int(b["hp"]),
+            "stat_mult": random.choice((3.0, 3.25, 3.5, 3.75, 4.0)),
         }]
         await _gauntlet_begin(q, context, q.from_user,
                               {"kind": "winter_boss", "boss_serial": b["serial"]}, queue)
@@ -51869,6 +52030,7 @@ def main() -> None:
     application.add_handler(CommandHandler("query", query_cmd))
     application.add_handler(CommandHandler("ping",  ping_cmd))
     application.add_handler(CommandHandler("help",  help_cmd))
+    application.add_handler(CommandHandler("adminhelp", adminhelp_cmd))
 
     # ── /motivation — send motivational audio clip ────────────────────────────
     application.add_handler(CommandHandler("motivation", motivation_cmd))
