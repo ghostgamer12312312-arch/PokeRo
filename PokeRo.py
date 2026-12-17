@@ -8928,20 +8928,8 @@ async def _hunt_inner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     _fresh = get_user(user.id) or profile or {}
     _leg_prog = int(_fresh.get("legendary_hunt_progress") or 0)
     _anc_prog = int(_fresh.get("ancient_hunt_progress") or 0)
-    _anc_thr = _rate_int("ancient_threshold", ANCIENT_HUNT_THRESHOLD)
-    _leg_thr = _rate_int("legendary_threshold", LEGENDARY_HUNT_THRESHOLD)
-    if _anc_prog >= _anc_thr:
-        rarity = "ancient"
-        pokemon_id = random.choice(ANCIENT_SLUGS)
-        update_user(user.id, ancient_hunt_progress=0)
-    elif _leg_prog >= _leg_thr:
-        rarity = "legendary"
-        _rare_pool = _gencode_legendary_pool()
-        pokemon_id = random.choice(_rare_pool)
-        update_user(user.id, legendary_hunt_progress=0)
-    else:
-        rarity = "common"
-        pokemon_id = random.choice(REGION_DEX[region][rarity])
+    rarity = "common"
+    pokemon_id = random.choice(REGION_DEX[region]["common"])
 
     # Roll shiny at spawn time (2% chance)
     is_shiny = roll_shiny(user.id)
@@ -9449,6 +9437,8 @@ async def battle_move_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         log_text += f"It deals {display_damage} Damage!\n"
         
         state["wild_hp"] = max(0, state["wild_hp"] - damage)
+        if (state.get("gauntlet") or {}).get("kind") == "winter_boss":
+            state["wild_hp"] = _wboss_battle_damage(state, user.id, damage)
 
     if state["wild_hp"] <= 0:
         state["wild_hp"] = 0
@@ -9633,10 +9623,8 @@ async def battle_move_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         if state.get("gauntlet", {}).get("kind") == "tower":
             log_text += "\n" + _eg_tower_defeat(user.id, state)
         elif state.get("gauntlet", {}).get("kind") == "winter_boss":
-            _serial = int(state["gauntlet"].get("boss_serial") or 0)
-            if _serial:
-                _wboss_mark_death(user.id, _serial)
-            log_text += ("\n💀 You cannot fight this boss again until the next spawn.")
+            log_text += ("\n💀 You whited out — but your damage to the boss is permanent! "
+                         "Every trainer can keep chipping its HP.")
         
         await query.edit_message_text(text=log_text)
         context.user_data['battle_state'] = None
@@ -9899,10 +9887,8 @@ async def _do_battle_switch(query, context: ContextTypes.DEFAULT_TYPE, pkmn_db_i
                 if state.get("gauntlet", {}).get("kind") == "tower":
                     switch_text += "\n" + _eg_tower_defeat(user.id, state)
                 elif state.get("gauntlet", {}).get("kind") == "winter_boss":
-                    _serial = int(state["gauntlet"].get("boss_serial") or 0)
-                    if _serial:
-                        _wboss_mark_death(user.id, _serial)
-                    switch_text += ("\n💀 You cannot fight this boss again until the next spawn.")
+                    switch_text += ("\n💀 You whited out — but your damage to the boss is permanent! "
+                                    "Every trainer can keep chipping its HP.")
                 await query.edit_message_text(switch_text)
                 context.user_data['battle_state'] = None
                 _clear_battle_lock(user.id)
@@ -17721,7 +17707,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• /guessboard — global Guessboard top 10\n"
         "• /vip — VIP Pass shop & status\n"
         "• /givetm — gift a TM to another trainer\n"
-        "• /mines &lt;bet&gt; &lt;bombs&gt; [rr|gc] — Mines gambling (50–10,000; 8–20 bombs)\n"
+        "• /mines &lt;bet&gt; &lt;bombs&gt; [rr|gc] — Mines gambling (50–10,000,000; 1–24 bombs)\n"
         "• /clan — Clans & guilds\n"
         "• /clanstartraid — start a clan raid (7-day cooldown)\n"
         "• /resetclanraid — admin: clear a clan's raid cooldown\n"
@@ -18324,9 +18310,6 @@ HUNT_RARITY_TAGS = [
 
 
 def _roll_hunt_rarity() -> str:
-    for tag, denom in HUNT_RARITY_TAGS:
-        if random.randint(1, int(denom)) == 1:
-            return tag
     return ""
 
 
@@ -20431,9 +20414,9 @@ async def _safari_hunt_encounter(user_id: int, region: str,
     remaining = max(0, SAFARI_HUNT_LIMIT - hunt_no)
     leg_seen = int(context.user_data.get("safari_legendary_seen", 0) or 0)
     shiny_seen = int(context.user_data.get("safari_shiny_seen", 0) or 0)
-    allow_leg = leg_seen < SAFARI_GUARANTEED_LEGENDARIES
+    allow_leg = False
     allow_shiny = shiny_seen < SAFARI_GUARANTEED_SHINIES
-    force_leg = allow_leg and remaining <= max(0, SAFARI_GUARANTEED_LEGENDARIES - leg_seen)
+    force_leg = False
     force_shiny = allow_shiny and remaining <= max(0, SAFARI_GUARANTEED_SHINIES - shiny_seen)
 
     pkmn_id, rarity = _safari_spawn_pokemon(
@@ -22576,6 +22559,49 @@ def _guardian_db_init() -> None:
             pass
     conn.commit()
 
+def _guardian_migration_v2() -> None:
+    """One-time roster reset after the canon-power reorder.
+
+    Existing owners lose their old guardians and instead receive a slightly
+    smaller set (2–3 fewer than they had) consisting of the lowest-tier
+    guardians from the new weakest→strongest roster. Equipped guardian is
+    reset to the strongest one granted. Guarded by a persistent flag so it
+    runs exactly once.
+    """
+    _guardian_db_init()
+    conn = get_db("ZNX.db")
+    conn.execute("CREATE TABLE IF NOT EXISTS guardian_migration_flags("
+                 "name TEXT PRIMARY KEY, done INTEGER DEFAULT 0)")
+    row = conn.execute("SELECT done FROM guardian_migration_flags "
+                       "WHERE name='v2_regrant'").fetchone()
+    if row and int(row[0] or 0):
+        return
+    uids = [r[0] for r in conn.execute(
+        "SELECT DISTINCT user_id FROM user_guardians").fetchall()]
+    ordered = [g["id"] for g in GUARDIANS]  # canon order: weakest → strongest
+    now = int(time.time())
+    for uid in uids:
+        old_n = int(conn.execute(
+            "SELECT COUNT(*) FROM user_guardians WHERE user_id=?",
+            (uid,)).fetchone()[0] or 0)
+        if old_n <= 0:
+            continue
+        give = max(0, old_n - random.randint(2, 3))
+        conn.execute("DELETE FROM user_guardians WHERE user_id=?", (uid,))
+        conn.execute("DELETE FROM guardian_equipped WHERE user_id=?", (uid,))
+        for gid in ordered[:give]:
+            conn.execute(
+                "INSERT OR IGNORE INTO user_guardians"
+                "(user_id, guardian_id, level, exp, obtained_at) "
+                "VALUES (?,?,1,0,?)", (uid, gid, now))
+        if give:
+            conn.execute(
+                "INSERT OR REPLACE INTO guardian_equipped(user_id, guardian_id) "
+                "VALUES (?,?)", (uid, ordered[give - 1]))
+    conn.execute("INSERT OR REPLACE INTO guardian_migration_flags(name, done) "
+                 "VALUES ('v2_regrant', 1)")
+    conn.commit()
+
 def _guardian_stage_count(chapter: int) -> int:
     """Every chapter has exactly 10 stages (stage 10 = BOSS)."""
     return 10
@@ -23648,22 +23674,22 @@ async def _gauntlet_stage_complete(query, context, state: dict, log: str) -> Non
 
     if g["kind"] == "winter_boss":
         b = _winter_boss_ensure()
-        dmg = int(state.get("wild_start_hp") or random.randint(10_000, 30_000))
-        new_hp = max(0, b["hp"] - dmg)
-        _w_meta_set("boss_hp", new_hp)
-        _winter_boss_damage_add(user.id, b["serial"], dmg)
-        _battle_crystals = max(1, dmg // 600)
-        _winter_award_crystals(user.id, _battle_crystals)
+        dmg = int(g.get("boss_dealt") or 0)
+        new_hp = int(b.get("hp") or 0)
         lines = [
-            f"\u2705 <b>{b['name']} defeated in battle!</b>",
-            f"\u2694\ufe0f Battle damage: <b>{dmg:,}</b>",
-            f"\U0001f4a0 +{_battle_crystals:,} Glacier Crystals",
+            f"\u2705 <b>{b['name']} battle finished!</b>",
+            f"\u2694\ufe0f Your battle damage: <b>{dmg:,}</b>",
+            "\U0001f9ca <i>Your damage is permanent — it stays on the boss even if you whited out.</i>",
         ]
-        if new_hp <= 0:
-            _wait = _winter_boss_mark_defeated()
-            lines.append(f"\U0001f3c6 <b>{b['name']} has fallen!</b> Rewards are being sent to the top damage dealers.")
-            lines.append(f"\u23f3 New boss in {_fmt_duration(max(0, _wait-int(time.time())))}.")
-            asyncio.create_task(_winter_boss_rewards(user.id, b["serial"], b["name"], context.bot))
+        if b.get("defeated") or new_hp <= 0:
+            if not g.get("boss_felled"):
+                g["boss_felled"] = True
+                _wait = _winter_boss_mark_defeated()
+                lines.append(f"\U0001f3c6 <b>{b['name']} has fallen!</b> Rewards go to the top damage dealer.")
+                lines.append(f"\u23f3 New boss in {_fmt_duration(max(0, _wait-int(time.time())))}.")
+                asyncio.create_task(_winter_boss_rewards(user.id, b["serial"], b["name"], context.bot))
+        else:
+            lines.append(f"\U0001f9ca Boss HP remaining: <b>{new_hp:,}</b>/{int(b.get('max') or 0):,}")
         try:
             await query.edit_message_text(
                 "\n".join(lines) + "\n\n" + _winter_boss_text(user.id),
@@ -25244,64 +25270,119 @@ _STONE_COL_TO_NAME = {
 }
 
 
+_AP_TP_FLOW = [
+    ("restricted", "Legendary / Mythical"),
+    ("ancient", "Ancient"),
+    ("rarity", "Rarity-tagged"),
+    ("shiny", "Shiny"),
+    ("winter", "Winter / Event"),
+    ("dualtype", "Dual-Type"),
+    ("dupspecies", "Duplicate Species"),
+    ("dupvariant", "Duplicate Species + Rarity Variant"),
+]
+_AP_TP_DUP_KEYS = ("dupspecies", "dupvariant")
+
+
+def _ap_tp_status(key: str, rules: dict) -> str:
+    if key not in rules:
+        return "Allowed (no limit)" if key in _AP_TP_DUP_KEYS else "Not set (allowed)"
+    v = int(rules.get(key, 0))
+    if key == "dupspecies":
+        return "🚫 No duplicates" if v <= 1 else f"✅ Max {v} copies"
+    if key == "dupvariant":
+        return "🚫 No duplicate variants" if v <= 1 else f"✅ Max {v} copies"
+    if v <= 0:
+        return "🚫 Not allowed"
+    return f"✅ Allowed · max {v}"
+
+
 def _tour_rules_keyboard(tid: int) -> InlineKeyboardMarkup:
     rules = _tour_rules(tid)
     rows: list[list[InlineKeyboardButton]] = []
-
-    def _limit_btn(key: str, label: str, n: int, cur: int) -> InlineKeyboardButton:
-        mark = "✅ " if int(cur) == n else ""
-        txt = "Off" if n == 0 else ("All" if n >= 6 else f"Max {n}")
-        return InlineKeyboardButton(f"{mark}{label}: {txt}",
-                                    callback_data=f"ap_tp_rule_set:{key}:{n}")
-
-    for key, label in (("restricted", "Legendary/Mythical"),
-                       ("ancient", "Ancient"),
-                       ("rarity", "Rarity"),
-                       ("winter", "Winter/Event"),
-                       ("dualtype", "Dual-Type")):
-        cur = int(rules.get(key, 0))
-        rows.append([InlineKeyboardButton(f"— {label} —", callback_data="ap_tp_noop")])
-        rows.append([_limit_btn(key, label, n, cur) for n in (0, 1, 2, 6)])
-
-    dup_species = int(rules.get("dupspecies", 0))
-    dup_variant = int(rules.get("dupvariant", 0))
-    rows.append([InlineKeyboardButton(
-        ("✅ " if dup_species == 1 else "⬜ ") + "No Duplicate Species",
-        callback_data="ap_tp_rule_set:dupspecies:1")])
-    rows.append([InlineKeyboardButton(
-        ("✅ " if dup_species == 1 else "⬜ ") + "Allow Duplicate Species",
-        callback_data="ap_tp_rule_set:dupspecies:0")])
-    rows.append([InlineKeyboardButton(
-        ("✅ " if dup_variant == 1 else "⬜ ") + "No Duplicate Species+Rarity",
-        callback_data="ap_tp_rule_set:dupvariant:1")])
-    rows.append([InlineKeyboardButton(
-        ("✅ " if dup_variant == 1 else "⬜ ") + "Allow Duplicate Variants",
-        callback_data="ap_tp_rule_set:dupvariant:0")])
-    rows.append([InlineKeyboardButton("🗑 Clear All Team Rules", callback_data="ap_tp_rules_clear")])
+    for i, (key, label) in enumerate(_AP_TP_FLOW):
+        rows.append([InlineKeyboardButton(
+            f"{label}: {_ap_tp_status(key, rules)}",
+            callback_data=f"ap_tp_wiz:ask:{i}")])
+    rows.append([InlineKeyboardButton("🗑 Clear All Team Rules",
+                                      callback_data="ap_tp_rules_clear")])
     rows.append(_ap_back_btn("ap_tourney"))
     return InlineKeyboardMarkup(rows)
 
 
+def _ap_tp_ask_kb(idx: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Allow", callback_data=f"ap_tp_wiz:yes:{idx}"),
+         InlineKeyboardButton("🚫 Don't allow", callback_data=f"ap_tp_wiz:no:{idx}")],
+        [InlineKeyboardButton("⬅️ Rules Menu", callback_data="ap_tp_rules")],
+    ])
+
+
+def _ap_tp_amount_kb(idx: int, key: str) -> InlineKeyboardMarkup:
+    opts = (2, 3, 4, 6) if key in _AP_TP_DUP_KEYS else (1, 2, 3, 6)
+    row = [InlineKeyboardButton(str(n), callback_data=f"ap_tp_wiz:set:{idx}:{n}")
+           for n in opts]
+    return InlineKeyboardMarkup([
+        row,
+        [InlineKeyboardButton("⬅️ Back", callback_data=f"ap_tp_wiz:ask:{idx}")],
+    ])
+
+
+async def _ap_safe_edit(query, text: str, kb: InlineKeyboardMarkup) -> None:
+    try:
+        await query.edit_message_text(text, parse_mode="HTML", reply_markup=kb)
+        return
+    except Exception:
+        pass
+    try:
+        await query.edit_message_caption(caption=text, parse_mode="HTML", reply_markup=kb)
+        return
+    except Exception:
+        pass
+    try:
+        await query.message.reply_text(text, parse_mode="HTML", reply_markup=kb)
+    except Exception:
+        pass
+
+
 async def _ap_render_tour_rules(query, tid: int) -> None:
-    """Render the tournament team-rules / duplicate-restriction panel."""
+    """Render the tournament team-rules menu."""
     kb = _tour_rules_keyboard(tid)
     txt = (f"{_tour_rules_text(tid)}\n\n"
-           "<i>Team limits are enforced when players join. Off = category not allowed; "
-           "All = up to 6.</i>")
-    try:
-        await query.edit_message_text(txt, parse_mode="HTML", reply_markup=kb)
+           "<i>Tap a rule to allow or deny it. Allowed rules then ask for the "
+           "limit. Changes apply when players join.</i>")
+    await _ap_safe_edit(query, txt, kb)
+
+
+async def _ap_render_tp_ask(query, tid: int, idx: int) -> None:
+    if idx >= len(_AP_TP_FLOW):
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📜 Rules Menu", callback_data="ap_tp_rules")],
+            _ap_back_btn("ap_tourney"),
+        ])
+        await _ap_safe_edit(
+            query,
+            _tour_rules_text(tid) + "\n\n✅ <b>Rule setup complete.</b>\n"
+            "<i>Tap a rule again to change it.</i>", kb)
         return
-    except Exception:
-        pass
-    try:
-        await query.edit_message_caption(caption=txt, parse_mode="HTML", reply_markup=kb)
-        return
-    except Exception:
-        pass
-    try:
-        await query.message.reply_text(txt, parse_mode="HTML", reply_markup=kb)
-    except Exception:
-        pass
+    rules = _tour_rules(tid)
+    key, label = _AP_TP_FLOW[idx]
+    txt = (f"📜 <b>TEAM RULE {idx + 1}/{len(_AP_TP_FLOW)} — {label}</b>\n\n"
+           f"Current: <b>{_ap_tp_status(key, rules)}</b>\n\n"
+           f"Allow <b>{label}</b> in tournament teams?")
+    await _ap_safe_edit(query, txt, _ap_tp_ask_kb(idx))
+
+
+async def _ap_render_tp_amount(query, tid: int, idx: int) -> None:
+    key, label = _AP_TP_FLOW[idx]
+    if key == "dupspecies":
+        q = "How many copies of the same species are allowed per team?"
+    elif key == "dupvariant":
+        q = "How many copies of the same species + rarity + shiny are allowed?"
+    else:
+        q = f"How many <b>{label}</b> Pokémon are allowed per team?"
+    txt = (f"📜 <b>{label} — ALLOWED</b>\n\n{q}\n\n"
+           "<i>Tap a number to save and continue to the next rule.</i>")
+    await _ap_safe_edit(query, txt, _ap_tp_amount_kb(idx, key))
 
 
 def _bm_ensure() -> None:
@@ -26820,6 +26901,55 @@ async def ap_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     if data == "ap_tp_noop":
+        await query.answer()
+        return
+
+    if data.startswith("ap_tp_wiz:"):
+        parts = data.split(":")
+        step = parts[1] if len(parts) > 1 else ""
+        row = _eg_current_tourney()
+        if not row:
+            await query.answer("No open tournament.", show_alert=True)
+            return
+        tid = int(row[0])
+        if step == "menu":
+            await query.answer()
+            await _ap_render_tour_rules(query, tid)
+            return
+        idx = int(parts[2]) if len(parts) > 2 and parts[2].lstrip("-").isdigit() else 0
+        if idx < 0:
+            idx = 0
+        if idx >= len(_AP_TP_FLOW):
+            await query.answer()
+            await _ap_render_tp_ask(query, tid, len(_AP_TP_FLOW))
+            return
+        key, label = _AP_TP_FLOW[idx]
+        rules = _tour_rules(tid)
+        if step == "ask":
+            await query.answer()
+            await _ap_render_tp_ask(query, tid, idx)
+            return
+        if step == "no":
+            rules[key] = 1 if key in _AP_TP_DUP_KEYS else 0
+            _tour_rules_set(tid, rules)
+            _ap_log(user.id, user.first_name or str(user.id),
+                    f"Tournament rule {key}=not allowed", None, None)
+            await query.answer(f"{label}: not allowed")
+            await _ap_render_tp_ask(query, tid, idx + 1)
+            return
+        if step == "yes":
+            await query.answer()
+            await _ap_render_tp_amount(query, tid, idx)
+            return
+        if step == "set":
+            n = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 1
+            rules[key] = n
+            _tour_rules_set(tid, rules)
+            _ap_log(user.id, user.first_name or str(user.id),
+                    f"Tournament rule {key}={n}", None, None)
+            await query.answer(f"{label}: max {n}")
+            await _ap_render_tp_ask(query, tid, idx + 1)
+            return
         await query.answer()
         return
 
@@ -42638,6 +42768,33 @@ def _winter_boss_damage_add(user_id: int, serial: int, dmg: int) -> None:
     conn.commit()
 
 
+def _wboss_battle_damage(state: dict, user_id: int, dmg: int) -> int:
+    """Apply a hit to the shared, persistent world-boss HP pool.
+    Damage is stored permanently the moment it is dealt. Returns remaining HP."""
+    g = state.get("gauntlet") or {}
+    if g.get("kind") != "winter_boss" or dmg <= 0:
+        return int(state.get("wild_hp") or 0)
+    serial = int(g.get("boss_serial") or 0)
+    b = _winter_boss_ensure()
+    if b.get("defeated") or int(b.get("hp") or 0) <= 0:
+        return 0
+    real = min(int(dmg), int(b["hp"]))
+    new_hp = max(0, int(b["hp"]) - real)
+    _w_meta_set("boss_hp", new_hp)
+    _winter_boss_damage_add(user_id, serial or b["serial"], real)
+    g["boss_dealt"] = int(g.get("boss_dealt") or 0) + real
+    _winter_award_crystals(user_id, max(1, real // 600))
+    if new_hp <= 0 and not g.get("boss_felled"):
+        g["boss_felled"] = True
+        _winter_boss_mark_defeated()
+        try:
+            asyncio.create_task(
+                _winter_boss_rewards(user_id, serial or b["serial"], b["name"], None))
+        except Exception:
+            pass
+    return new_hp
+
+
 WINTER_BOSS_QUICK_CD_SECONDS = 30
 
 
@@ -45037,9 +45194,9 @@ async def givetm_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 # ── Mines gambling ───────────────────────────────────────────────────────────
 _MINES_TILES = 25
 _MINES_MIN_BET = 50
-_MINES_MAX_BET = 10_000
-_MINES_MIN_BOMBS = 8
-_MINES_MAX_BOMBS = 20
+_MINES_MAX_BET = 10_000_000
+_MINES_MIN_BOMBS = 1
+_MINES_MAX_BOMBS = 24
 
 _MINES_CURRENCIES = {
     "gc": ("glacier_crystals", "Glacier Crystals", "💠"),
@@ -45094,7 +45251,7 @@ def _mines_multiplier(bombs: int, safe: int) -> float:
     mult = 1.0
     for i in range(safe):
         mult *= (_MINES_TILES - i) / max(1, safe_total - i)
-    return max(1.0, min(10.0, mult * 0.97))
+    return max(1.0, mult * 0.97)
 
 
 def _mines_meta(g: dict) -> tuple[str, str, str, set, set, int]:
@@ -51551,6 +51708,10 @@ def main() -> None:
             print(f"[SUPABASE] startup sync error: {e}")
     init_db()
     _run_production_cleanup()
+    try:
+        _guardian_migration_v2()
+    except Exception as _e:
+        print(f"[GUARDIAN] migration error: {_e}")
     # Load the persistent PokéAPI cache from disk into memory. Must happen
     # before any handler can run so /hunt, battles, etc. hit a warm cache
     # from the very first update instead of rebuilding it on demand.
